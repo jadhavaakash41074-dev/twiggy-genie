@@ -1,0 +1,16 @@
+fastapi
+uvicorn[standard]
+sqlalchemy[asyncio]
+asyncpg
+greenlet
+pydantic
+pydantic-settings
+email-validator
+python-dotenv
+python-jose[cryptography]
+passlib[bcrypt]
+bcrypt==5.1.0
+fastmcp
+httpx
+pytest
+pytest-asyncio

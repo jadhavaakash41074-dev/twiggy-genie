@@ -1,0 +1,94 @@
+from datetime import datetime, timedelta, timezone
+
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.models.user import User
+from app.schemas.auth import SignupRequest
+
+ALGORITHM = "HS256"
+DEFAULT_EXPIRE_HOURS = 24
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    return pwd_context.verify(plain_password, hashed_password)
+
+
+def _token_expiry_delta() -> timedelta:
+    expire_hours = getattr(settings, "JWT_EXPIRE_HOURS", None)
+    if expire_hours is not None:
+        return timedelta(hours=expire_hours)
+    expire_minutes = getattr(settings, "ACCESS_TOKEN_EXPIRE_MINUTES", None)
+    if expire_minutes is not None:
+        return timedelta(minutes=expire_minutes)
+    return timedelta(hours=DEFAULT_EXPIRE_HOURS)
+
+
+def create_access_token(user_id: int) -> str:
+    expire = datetime.now(timezone.utc) + _token_expiry_delta()
+    payload = {"sub": str(user_id), "exp": expire}
+    return jwt.encode(payload, settings.JWT_SECRET, algorithm=ALGORITHM)
+
+
+def decode_token(token: str) -> int | None:
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[ALGORITHM])
+        subject = payload.get("sub")
+        if subject is None:
+            return None
+        return int(subject)
+    except (JWTError, ValueError, TypeError):
+        return None
+
+
+def _normalize_email(email: str) -> str:
+    return email.strip().lower()
+
+
+async def get_user_by_email(session: AsyncSession, email: str) -> User | None:
+    stmt = select(User).where(User.email == _normalize_email(email))
+    result = await session.execute(stmt)
+    return result.scalar_one_or_none()
+
+
+async def get_user_by_id(session: AsyncSession, user_id: int) -> User | None:
+    stmt = select(User).where(User.id == user_id)
+    result = await session.execute(stmt)
+    return result.scalar_one_or_none()
+
+
+async def create_user(session: AsyncSession, data: SignupRequest) -> User:
+    user = User(
+        email=_normalize_email(data.email),
+        hashed_password=hash_password(data.password),
+        name=data.name.strip(),
+        city=data.city,
+        diet=data.diet,
+        allergens=list(data.allergens) if data.allergens is not None else [],
+    )
+    session.add(user)
+    await session.commit()
+    await session.refresh(user)
+    return user
+
+
+async def authenticate_user(
+    session: AsyncSession,
+    email: str,
+    password: str,
+) -> User | None:
+    user = await get_user_by_email(session, email)
+    if user is None:
+        return None
+    if not verify_password(password, user.hashed_password):
+        return None
+    return user
