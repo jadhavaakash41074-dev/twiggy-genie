@@ -8,6 +8,8 @@ class SignupRequest(BaseModel):
     city: str | None = None
     diet: str | None = None
     allergens: list[str] = Field(default_factory=list)
+    budget: int | None = Field(default=None, gt=0)
+    address: str | None = None
 
 
 class LoginRequest(BaseModel):
@@ -29,3 +31,5 @@ class UserResponse(BaseModel):
     city: str | None = None
     diet: str | None = None
     allergens: list[str]
+    budget: int | None = None
+    address: str | None = None

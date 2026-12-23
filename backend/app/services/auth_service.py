@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.user import User
 from app.schemas.auth import SignupRequest
+from app.services.guardrail_service import normalize_diet
 
 ALGORITHM = "HS256"
 DEFAULT_EXPIRE_HOURS = 24
@@ -72,8 +73,10 @@ async def create_user(session: AsyncSession, data: SignupRequest) -> User:
         hashed_password=hash_password(data.password),
         name=data.name.strip(),
         city=data.city,
-        diet=data.diet,
+        diet=normalize_diet(data.diet),
         allergens=list(data.allergens) if data.allergens is not None else [],
+        budget=data.budget,
+        address=data.address,
     )
     session.add(user)
     await session.commit()
