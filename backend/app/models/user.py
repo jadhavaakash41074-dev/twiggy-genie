@@ -18,6 +18,7 @@ class User(Base):
     allergens: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     budget: Mapped[int | None] = mapped_column(Integer, nullable=True)
     address: Mapped[str | None] = mapped_column(String, nullable=True)
+    mobile: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

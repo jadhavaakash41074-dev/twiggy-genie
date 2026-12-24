@@ -1,4 +1,23 @@
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+import re
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+_INDIAN_MOBILE_RE = re.compile(r"^[6-9]\d{9}$")
+
+
+def normalize_indian_mobile(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = re.sub(r"[\s\-]+", "", value.strip())
+    if not cleaned:
+        return None
+    if cleaned.startswith("+91"):
+        cleaned = cleaned[3:]
+    if not _INDIAN_MOBILE_RE.fullmatch(cleaned):
+        raise ValueError(
+            "Invalid mobile number: must be a 10-digit Indian mobile number starting with 6-9"
+        )
+    return cleaned
 
 
 class SignupRequest(BaseModel):
@@ -10,6 +29,27 @@ class SignupRequest(BaseModel):
     allergens: list[str] = Field(default_factory=list)
     budget: int | None = Field(default=None, gt=0)
     address: str | None = None
+    mobile: str | None = None
+
+    @field_validator("mobile")
+    @classmethod
+    def validate_mobile(cls, value: str | None) -> str | None:
+        return normalize_indian_mobile(value)
+
+
+class ProfileUpdateRequest(BaseModel):
+    name: str | None = None
+    city: str | None = None
+    diet: str | None = None
+    allergens: list[str] | None = None
+    budget: int | None = Field(default=None, gt=0)
+    address: str | None = None
+    mobile: str | None = None
+
+    @field_validator("mobile")
+    @classmethod
+    def validate_mobile(cls, value: str | None) -> str | None:
+        return normalize_indian_mobile(value)
 
 
 class LoginRequest(BaseModel):
@@ -26,10 +66,11 @@ class UserResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    email: EmailStr
+    email: str
     name: str
     city: str | None = None
     diet: str | None = None
     allergens: list[str]
     budget: int | None = None
     address: str | None = None
+    mobile: str | None = None

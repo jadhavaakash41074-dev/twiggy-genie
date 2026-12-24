@@ -98,6 +98,16 @@ def check_restaurant_open(restaurant) -> None:
         )
 
 
+def check_city(user_city: str | None, restaurant_city: str) -> None:
+    if not user_city or not user_city.strip():
+        return
+    if restaurant_city.strip().lower() != user_city.strip().lower():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Restaurant is in {restaurant_city} but your city is {user_city}",
+        )
+
+
 def check_budget(
     total: int,
     budget: int | None,

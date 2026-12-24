@@ -48,9 +48,10 @@ async def list_restaurants(
     user_city: str | None = Depends(get_optional_user_city),
     db: AsyncSession = Depends(get_db),
 ) -> list[RestaurantOut]:
+    effective_city = city if (city and city.strip()) else user_city
     restaurants = await search_restaurants(
         db,
-        city=city,
+        city=effective_city,
         cuisine=cuisine,
         veg_only=veg_only,
         max_price=max_price,

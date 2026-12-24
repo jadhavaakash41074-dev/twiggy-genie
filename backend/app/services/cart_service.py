@@ -8,6 +8,7 @@ from app.models.user import User
 from app.schemas.commerce import CartItemOut, CartOut
 from app.services.guardrail_service import (
     check_allergens,
+    check_city,
     check_diet,
     check_restaurant_open,
 )
@@ -46,6 +47,7 @@ async def add_to_cart(
     check_restaurant_open(restaurant)
     check_diet(user.diet, dish.veg_type, dish.jain_friendly)
     check_allergens(user.allergens or [], dish.allergens or [])
+    check_city(user.city, restaurant.city)
 
     existing_items = await get_cart_items(session, user.id)
     if existing_items and any(

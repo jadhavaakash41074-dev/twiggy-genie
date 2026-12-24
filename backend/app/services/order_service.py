@@ -1,0 +1,467 @@
+import hashlib
+import math
+import uuid
+from collections import defaultdict
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
+
+from fastapi import HTTPException, status
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.cart import CartItem
+from app.models.order import Order, OrderConfirmation, OrderItem
+from app.models.restaurant import Dish, Restaurant
+from app.models.user import User
+from app.schemas.commerce import CartItemOut
+from app.schemas.order import OrderItemOut, OrderOut, PreviewResponse
+from app.services.guardrail_service import (
+    check_allergens,
+    check_budget,
+    check_city,
+    check_diet,
+    check_restaurant_open,
+)
+from app.services.restaurant_service import (
+    CITY_CENTERS,
+    DEFAULT_TRAVEL_MINUTES,
+    MAX_TRAVEL_MINUTES,
+    haversine_km,
+)
+
+CONFIRMATION_TTL_MINUTES = 5
+HIGH_VALUE_THRESHOLD = 2000
+
+
+def compute_cart_hash(
+    restaurant_id: str,
+    entries: Sequence[tuple[str, int, int]],
+) -> str:
+    """SHA-256 hash of restaurant_id and sorted (dish_id, quantity, unit_price)."""
+    parts = sorted(
+        f"{dish_id}:{quantity}:{unit_price}"
+        for dish_id, quantity, unit_price in entries
+    )
+    payload = f"{restaurant_id}|{'|'.join(parts)}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def compute_order_eta(
+    restaurant: Restaurant,
+    user_city: str | None,
+    dishes: Sequence[Dish],
+) -> int:
+    """Order ETA uses MAX prep_minutes across ordered dishes + distance travel."""
+    prep = max((int(d.prep_minutes) for d in dishes), default=15)
+
+    center = (
+        CITY_CENTERS.get(user_city.strip().lower())
+        if user_city and user_city.strip()
+        else None
+    )
+    if center is not None:
+        distance_km = haversine_km(
+            center[0],
+            center[1],
+            restaurant.lat,
+            restaurant.lng,
+        )
+        travel_minutes = min(5 + math.ceil(distance_km * 3), MAX_TRAVEL_MINUTES)
+    else:
+        travel_minutes = DEFAULT_TRAVEL_MINUTES
+
+    return int(prep + travel_minutes)
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def compute_status(order: Order, now: datetime | None = None) -> str:
+    if order.status == "CANCELLED":
+        return "CANCELLED"
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elapsed = (_ensure_utc(now) - _ensure_utc(order.placed_at)).total_seconds()
+    if elapsed < 30:
+        return "PLACED"
+    if elapsed < 90:
+        return "ACCEPTED"
+    if elapsed < 180:
+        return "PREPARING"
+    if elapsed < 300:
+        return "OUT_FOR_DELIVERY"
+    return "DELIVERED"
+
+
+async def _load_cart_bundle(
+    session: AsyncSession,
+    user_id: int,
+) -> list[tuple[CartItem, Dish, Restaurant]]:
+    stmt = (
+        select(CartItem, Dish, Restaurant)
+        .join(Dish, CartItem.dish_id == Dish.id)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(CartItem.user_id == user_id)
+        .order_by(CartItem.id.asc())
+    )
+    return list((await session.execute(stmt)).all())
+
+
+def _validate_bundle_and_compute(
+    user: User,
+    rows: list[tuple[CartItem, Dish, Restaurant]],
+) -> tuple[Restaurant, list[Dish], list[CartItemOut], int, str]:
+    restaurant_ids = {rest.id for _, _, rest in rows}
+    if len(restaurant_ids) != 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cart contains items from multiple restaurants. Clear cart first.",
+        )
+
+    restaurant = rows[0][2]
+    dishes: list[Dish] = []
+    item_outs: list[CartItemOut] = []
+    hash_entries: list[tuple[str, int, int]] = []
+    total = 0
+
+    for cart_item, dish, rest in rows:
+        check_restaurant_open(rest)
+        check_diet(user.diet, dish.veg_type, dish.jain_friendly)
+        check_allergens(user.allergens or [], dish.allergens or [])
+        check_city(user.city, rest.city)
+
+        unit_price = int(round(dish.price))
+        line_total = unit_price * cart_item.quantity
+        total += line_total
+
+        dishes.append(dish)
+        hash_entries.append((dish.id, cart_item.quantity, unit_price))
+        item_outs.append(
+            CartItemOut(
+                dish_id=dish.id,
+                name=dish.name,
+                quantity=cart_item.quantity,
+                price=unit_price,
+                line_total=line_total,
+                restaurant_id=rest.id,
+            )
+        )
+
+    cart_hash = compute_cart_hash(restaurant.id, hash_entries)
+    return restaurant, dishes, item_outs, total, cart_hash
+
+
+async def preview_order(
+    session: AsyncSession,
+    user: User,
+    confirm_high_value: bool = False,
+) -> PreviewResponse:
+    rows = await _load_cart_bundle(session, user.id)
+    if not rows:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cart is empty",
+        )
+
+    restaurant, dishes, item_outs, total, cart_hash = _validate_bundle_and_compute(
+        user,
+        rows,
+    )
+    check_budget(total, user.budget, confirm_high_value=confirm_high_value)
+
+    eta_minutes = compute_order_eta(restaurant, user.city, dishes)
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(minutes=CONFIRMATION_TTL_MINUTES)
+
+    confirmation = OrderConfirmation(
+        id=uuid.uuid4().hex,
+        user_id=user.id,
+        cart_hash=cart_hash,
+        total=total,
+        expires_at=expires_at,
+        used_at=None,
+    )
+    session.add(confirmation)
+    await session.commit()
+    await session.refresh(confirmation)
+
+    return PreviewResponse(
+        confirmation_id=confirmation.id,
+        restaurant_id=restaurant.id,
+        restaurant_name=restaurant.name,
+        items=item_outs,
+        total=total,
+        eta_minutes=eta_minutes,
+        delivery_address=user.address,
+        address_missing=not (user.address and user.address.strip()),
+        mobile_missing=not (user.mobile and user.mobile.strip()),
+        expires_at=confirmation.expires_at,
+        requires_high_value_confirmation=total > HIGH_VALUE_THRESHOLD,
+    )
+
+
+async def place_order(
+    session: AsyncSession,
+    user: User,
+    confirmation_id: str,
+) -> OrderOut:
+    conf_stmt = (
+        select(OrderConfirmation)
+        .where(OrderConfirmation.id == confirmation_id)
+        .with_for_update()
+    )
+    confirmation = (await session.execute(conf_stmt)).scalar_one_or_none()
+    if confirmation is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid confirmation_id",
+        )
+    if confirmation.user_id != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Confirmation does not belong to current user",
+        )
+    if confirmation.used_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Confirmation already used",
+        )
+
+    now = datetime.now(timezone.utc)
+    if _ensure_utc(confirmation.expires_at) < now:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Confirmation expired",
+        )
+
+    rows = await _load_cart_bundle(session, user.id)
+    if not rows:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cart changed after preview, preview again",
+        )
+
+    # Compute current cart hash first so cart edits trigger the explicit mismatch error.
+    restaurant_ids = {rest.id for _, _, rest in rows}
+    if len(restaurant_ids) != 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cart changed after preview, preview again",
+        )
+    current_entries = [
+        (dish.id, cart_item.quantity, int(round(dish.price)))
+        for cart_item, dish, _ in rows
+    ]
+    current_hash = compute_cart_hash(rows[0][2].id, current_entries)
+    if current_hash != confirmation.cart_hash:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cart changed after preview, preview again",
+        )
+
+    restaurant, dishes, item_outs, total, _ = _validate_bundle_and_compute(user, rows)
+    # Confirmation was already issued via preview_order (which enforced confirm_high_value).
+    check_budget(
+        total,
+        user.budget,
+        confirm_high_value=(confirmation.total > HIGH_VALUE_THRESHOLD),
+    )
+
+    eta_minutes = compute_order_eta(restaurant, user.city, dishes)
+
+    order = Order(
+        user_id=user.id,
+        restaurant_id=restaurant.id,
+        status="PLACED",
+        total=total,
+        eta_minutes=eta_minutes,
+        delivery_address=user.address,
+        delivery_mobile=user.mobile,
+        placed_at=now,
+    )
+    session.add(order)
+    await session.flush()
+
+    order_items: list[OrderItem] = []
+    for item_out in item_outs:
+        oi = OrderItem(
+            order_id=order.id,
+            dish_id=item_out.dish_id,
+            dish_name=item_out.name,
+            unit_price=item_out.price,
+            quantity=item_out.quantity,
+            line_total=item_out.line_total,
+        )
+        session.add(oi)
+        order_items.append(oi)
+
+    confirmation.used_at = now
+    await session.execute(delete(CartItem).where(CartItem.user_id == user.id))
+    await session.commit()
+    await session.refresh(order)
+
+    return OrderOut(
+        id=order.id,
+        restaurant_id=order.restaurant_id,
+        restaurant_name=restaurant.name,
+        status=order.status,
+        total=order.total,
+        eta_minutes=order.eta_minutes,
+        delivery_address=order.delivery_address,
+        delivery_mobile=order.delivery_mobile,
+        placed_at=order.placed_at,
+        items=[OrderItemOut.model_validate(oi) for oi in order_items],
+    )
+
+
+async def _build_order_out(
+    session: AsyncSession,
+    order: Order,
+) -> OrderOut:
+    restaurant = await session.get(Restaurant, order.restaurant_id)
+    restaurant_name = restaurant.name if restaurant is not None else order.restaurant_id
+    items = (
+        await session.execute(
+            select(OrderItem)
+            .where(OrderItem.order_id == order.id)
+            .order_by(OrderItem.id.asc())
+        )
+    ).scalars().all()
+    return OrderOut(
+        id=order.id,
+        restaurant_id=order.restaurant_id,
+        restaurant_name=restaurant_name,
+        status=order.status,
+        total=order.total,
+        eta_minutes=order.eta_minutes,
+        delivery_address=order.delivery_address,
+        delivery_mobile=order.delivery_mobile,
+        placed_at=order.placed_at,
+        items=[OrderItemOut.model_validate(oi) for oi in items],
+    )
+
+
+async def get_order(
+    session: AsyncSession,
+    user: User,
+    order_id: int,
+) -> OrderOut:
+    order = await session.get(Order, order_id)
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Order {order_id} not found",
+        )
+    if order.user_id != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Order does not belong to current user",
+        )
+
+    new_status = compute_status(order)
+    if new_status != order.status:
+        order.status = new_status
+        await session.commit()
+        await session.refresh(order)
+
+    return await _build_order_out(session, order)
+
+
+async def list_orders(session: AsyncSession, user: User) -> list[OrderOut]:
+    orders = list(
+        (
+            await session.execute(
+                select(Order)
+                .where(Order.user_id == user.id)
+                .order_by(Order.placed_at.desc(), Order.id.desc())
+            )
+        ).scalars().all()
+    )
+    if not orders:
+        return []
+
+    now = datetime.now(timezone.utc)
+    dirty = False
+    for order in orders:
+        new_status = compute_status(order, now)
+        if new_status != order.status:
+            order.status = new_status
+            dirty = True
+    if dirty:
+        await session.commit()
+
+    order_ids = [o.id for o in orders]
+    rest_ids = list({o.restaurant_id for o in orders})
+
+    items = (
+        await session.execute(
+            select(OrderItem)
+            .where(OrderItem.order_id.in_(order_ids))
+            .order_by(OrderItem.id.asc())
+        )
+    ).scalars().all()
+    items_by_order: dict[int, list[OrderItem]] = defaultdict(list)
+    for item in items:
+        items_by_order[item.order_id].append(item)
+
+    rests = (
+        await session.execute(select(Restaurant).where(Restaurant.id.in_(rest_ids)))
+    ).scalars().all()
+    rest_names = {r.id: r.name for r in rests}
+
+    return [
+        OrderOut(
+            id=o.id,
+            restaurant_id=o.restaurant_id,
+            restaurant_name=rest_names.get(o.restaurant_id, o.restaurant_id),
+            status=o.status,
+            total=o.total,
+            eta_minutes=o.eta_minutes,
+            delivery_address=o.delivery_address,
+            delivery_mobile=o.delivery_mobile,
+            placed_at=o.placed_at,
+            items=[OrderItemOut.model_validate(oi) for oi in items_by_order[o.id]],
+        )
+        for o in orders
+    ]
+
+
+async def cancel_order(
+    session: AsyncSession,
+    user: User,
+    order_id: int,
+) -> OrderOut:
+    order = await session.get(Order, order_id)
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Order {order_id} not found",
+        )
+    if order.user_id != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Order does not belong to current user",
+        )
+
+    now = datetime.now(timezone.utc)
+    new_status = compute_status(order, now)
+    if new_status != order.status:
+        order.status = new_status
+
+    if order.status not in ("PLACED", "ACCEPTED"):
+        if new_status != "CANCELLED":
+            await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot cancel order in status '{order.status}'",
+        )
+
+    order.status = "CANCELLED"
+    order.cancelled_at = now
+    await session.commit()
+    await session.refresh(order)
+
+    return await _build_order_out(session, order)

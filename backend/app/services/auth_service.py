@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.user import User
-from app.schemas.auth import SignupRequest
+from app.schemas.auth import ProfileUpdateRequest, SignupRequest
 from app.services.guardrail_service import normalize_diet
 
 ALGORITHM = "HS256"
@@ -77,8 +77,37 @@ async def create_user(session: AsyncSession, data: SignupRequest) -> User:
         allergens=list(data.allergens) if data.allergens is not None else [],
         budget=data.budget,
         address=data.address,
+        mobile=data.mobile,
     )
     session.add(user)
+    await session.commit()
+    await session.refresh(user)
+    return user
+
+
+async def update_user_profile(
+    session: AsyncSession,
+    user: User,
+    data: ProfileUpdateRequest,
+) -> User:
+    updates = data.model_dump(exclude_unset=True)
+    if "name" in updates and updates["name"] is not None:
+        user.name = updates["name"].strip()
+    if "city" in updates:
+        user.city = updates["city"]
+    if "diet" in updates:
+        user.diet = normalize_diet(updates["diet"])
+    if "allergens" in updates:
+        user.allergens = (
+            list(updates["allergens"]) if updates["allergens"] is not None else []
+        )
+    if "budget" in updates:
+        user.budget = updates["budget"]
+    if "address" in updates:
+        user.address = updates["address"]
+    if "mobile" in updates:
+        user.mobile = updates["mobile"]
+
     await session.commit()
     await session.refresh(user)
     return user

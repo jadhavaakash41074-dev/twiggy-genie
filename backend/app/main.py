@@ -5,6 +5,8 @@ from fastapi import FastAPI
 
 from app.routers.auth import router as auth_router
 from app.routers.cart import router as cart_router
+from app.routers.eval_token import router as eval_token_router
+from app.routers.orders import router as orders_router
 from app.routers.restaurants import router as restaurants_router
 
 
@@ -18,6 +20,8 @@ app = FastAPI(title="Twiggy Commerce API", lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(restaurants_router)
 app.include_router(cart_router)
+app.include_router(orders_router)
+app.include_router(eval_token_router)
 
 
 @app.get("/health")

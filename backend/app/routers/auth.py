@@ -7,6 +7,7 @@ from app.database import get_db
 from app.models.user import User
 from app.schemas.auth import (
     LoginRequest,
+    ProfileUpdateRequest,
     SignupRequest,
     TokenResponse,
     UserResponse,
@@ -18,6 +19,7 @@ from app.services.auth_service import (
     decode_token,
     get_user_by_email,
     get_user_by_id,
+    update_user_profile,
 )
 
 router = APIRouter(prefix="/api", tags=["auth"])
@@ -92,3 +94,12 @@ async def login(
 @router.get("/me", response_model=UserResponse)
 async def get_me(current_user: User = Depends(get_current_user)) -> User:
     return current_user
+
+
+@router.patch("/me", response_model=UserResponse)
+async def update_me(
+    payload: ProfileUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> User:
+    return await update_user_profile(db, current_user, payload)
