@@ -122,11 +122,28 @@ def compute_eta(
     return int(prep + travel_minutes)
 
 
-async def get_menu(session: AsyncSession, restaurant_id: str) -> list[Dish]:
-    stmt = (
-        select(Dish)
-        .where(Dish.restaurant_id == restaurant_id)
-        .order_by(Dish.name.asc())
-    )
+async def get_menu(
+    session: AsyncSession,
+    restaurant_id: str,
+    *,
+    veg_only: bool = False,
+    min_spice: int | None = None,
+    max_spice: int | None = None,
+    max_price: int | None = None,
+    limit: int | None = None,
+) -> list[Dish]:
+    stmt = select(Dish).where(Dish.restaurant_id == restaurant_id)
+    if veg_only:
+        stmt = stmt.where(Dish.veg_type == "veg")
+    if min_spice is not None:
+        stmt = stmt.where(Dish.spice_level >= min_spice)
+    if max_spice is not None:
+        stmt = stmt.where(Dish.spice_level <= max_spice)
+    if max_price is not None:
+        stmt = stmt.where(Dish.price <= max_price)
+    stmt = stmt.order_by(Dish.name.asc())
+    if limit is not None:
+        safe_limit = min(max(limit, 1), MAX_LIMIT)
+        stmt = stmt.limit(safe_limit)
     result = await session.execute(stmt)
     return list(result.scalars().all())
