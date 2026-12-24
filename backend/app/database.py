@@ -19,7 +19,15 @@ def _build_connect_args(database_url: str) -> dict[str, object]:
         return {}
     if "ssl" in parse_qs(parsed.query):
         return {}
-    return {"ssl": ssl.create_default_context()}
+    ctx = ssl.create_default_context()
+    if host.endswith(".pooler.supabase.com"):
+        # Supabase Session Pooler presents a self-signed certificate chain that
+        # Python's default CA bundle rejects. Encryption stays enabled, while
+        # peer identity verification is disabled (acceptable for hackathon;
+        # production should pin the Supabase CA certificate instead).
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return {"ssl": ctx}
 
 
 engine = create_async_engine(

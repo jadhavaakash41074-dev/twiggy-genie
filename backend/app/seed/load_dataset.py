@@ -4,12 +4,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.database import AsyncSessionLocal, Base, engine
 from app.models import Dish, Restaurant
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
+UPSERT_CHUNK_SIZE = 500
 
 
 def _parse_bool(value: Any) -> bool:
@@ -83,30 +84,85 @@ def _build_dish(row: dict[str, Any]) -> Dish:
     )
 
 
-async def load_dataset() -> tuple[int, int]:
+def _restaurant_dict(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "name": str(row["name"]),
+        "city": str(row["city"]),
+        "cuisine": str(row["cuisine"]),
+        "description": str(row["description"]),
+        "lat": float(row["lat"]),
+        "lng": float(row["lng"]),
+        "rating": float(row["rating"]),
+        "open_hours": str(row["open_hours"]),
+        "is_open": _parse_bool(row["is_open"]),
+        "price_band": int(row["price_band"]),
+    }
+
+
+def _dish_dict(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "restaurant_id": str(row["restaurant_id"]),
+        "name": str(row["name"]),
+        "veg_type": str(row["veg_type"]),
+        "jain_friendly": _parse_bool(row["jain_friendly"]),
+        "spice_level": int(row["spice_level"]),
+        "allergens": _parse_allergens(row["allergens"]),
+        "price": float(row["price"]),
+        "prep_minutes": int(row["prep_minutes"]),
+        "rating": float(row["rating"]),
+    }
+
+
+async def _upsert_rows(
+    session: AsyncSession,
+    model: type[Restaurant] | type[Dish],
+    rows: list[dict[str, Any]],
+) -> None:
+    if not rows:
+        return
+    update_cols = [col.name for col in model.__table__.columns if col.name != "id"]
+    for i in range(0, len(rows), UPSERT_CHUNK_SIZE):
+        chunk = rows[i : i + UPSERT_CHUNK_SIZE]
+        stmt = pg_insert(model).values(chunk)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[model.id],
+            set_={col: stmt.excluded[col] for col in update_cols},
+        )
+        await session.execute(stmt)
+
+
+async def load_dataset_with_engine(
+    target_engine: AsyncEngine,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> tuple[int, int]:
+    from app.database import Base
+
     restaurants_path = _find_dataset_file("restaurants")
     dishes_path = _find_dataset_file("dishes")
 
-    restaurant_rows = _read_records(restaurants_path)
-    dish_rows = _read_records(dishes_path)
+    restaurant_rows = [_restaurant_dict(row) for row in _read_records(restaurants_path)]
+    dish_rows = [_dish_dict(row) for row in _read_records(dishes_path)]
 
-    restaurants = [_build_restaurant(row) for row in restaurant_rows]
-    dishes = [_build_dish(row) for row in dish_rows]
-
-    async with engine.begin() as conn:
+    async with target_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
 
-    async with AsyncSessionLocal() as session:
-        # Delete in foreign-key order: dishes first, then restaurants.
-        await session.execute(delete(Dish))
-        await session.execute(delete(Restaurant))
-        session.add_all(restaurants)
-        await session.flush()
-        session.add_all(dishes)
+    async with session_factory() as session:
+        # Upsert restaurants first, then dishes (preserves users/orders/carts).
+        await _upsert_rows(session, Restaurant, restaurant_rows)
+        await _upsert_rows(session, Dish, dish_rows)
         await session.commit()
 
+    return len(restaurant_rows), len(dish_rows)
+
+
+async def load_dataset() -> tuple[int, int]:
+    from app.database import AsyncSessionLocal, engine
+
+    counts = await load_dataset_with_engine(engine, AsyncSessionLocal)
     await engine.dispose()
-    return len(restaurants), len(dishes)
+    return counts
 
 
 async def main() -> None:
