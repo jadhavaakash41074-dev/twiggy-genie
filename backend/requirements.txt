@@ -12,5 +12,8 @@ passlib[bcrypt]
 bcrypt==5.1.0
 fastmcp
 httpx
+langgraph==1.3.6
+langchain-core==1.9.6
+langchain-google-genai==4.6.1
 pytest
 pytest-asyncio

@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.mcp_server import mcp_app
+from app.routers.agent import router as agent_router
 from app.routers.auth import router as auth_router
 from app.routers.cart import router as cart_router
 from app.routers.eval_token import router as eval_token_router
@@ -24,6 +25,7 @@ app.include_router(restaurants_router)
 app.include_router(cart_router)
 app.include_router(orders_router)
 app.include_router(eval_token_router)
+app.include_router(agent_router)
 
 
 @app.get("/health")
