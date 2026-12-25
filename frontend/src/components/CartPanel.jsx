@@ -1,29 +1,17 @@
 import React, { useState } from "react";
-
-function formatOrdinal(n) {
-  const num = Number(n);
-  if (!num || num < 1) return `${n}`;
-  const mod100 = num % 100;
-  if (mod100 >= 11 && mod100 <= 13) return `${num}th`;
-  switch (num % 10) {
-    case 1:
-      return `${num}st`;
-    case 2:
-      return `${num}nd`;
-    case 3:
-      return `${num}rd`;
-    default:
-      return `${num}th`;
-  }
-}
+import OrderHistoryList from "./OrderHistoryList.jsx";
+import OrderTrackingCard from "./OrderTrackingCard.jsx";
 
 export default function CartPanel({
   cart,
   userBudget,
-  latestOrder,
+  activeOrder,
+  pastOrders,
   orderCount,
   onSetQuantity,
   onClearCart,
+  onCancelOrder,
+  onReorder,
   clearing,
   mobileOpen,
   onCloseMobile,
@@ -43,7 +31,7 @@ export default function CartPanel({
     try {
       await onSetQuantity(dishId, Math.max(0, nextQty));
     } catch (err) {
-      setCartError(err.message || "Quantity update nahi ho payi.");
+      setCartError(err.message || "Could not update quantity.");
     } finally {
       setBusyDishId(null);
     }
@@ -56,9 +44,17 @@ export default function CartPanel({
         onClick={onCloseMobile}
       />
       <aside className={`cart-panel ${mobileOpen ? "open" : ""}`}>
+        {activeOrder && (
+          <OrderTrackingCard
+            order={activeOrder}
+            orderCount={orderCount}
+            onCancelOrder={onCancelOrder}
+          />
+        )}
+
         <div className="cart-card">
           <div className="cart-header">
-            <h3>🧺 Aapka Cart</h3>
+            <h3>🧺 Your Cart</h3>
             {mobileOpen && (
               <button
                 type="button"
@@ -74,7 +70,9 @@ export default function CartPanel({
             <div className="cart-empty">
               <div className="cart-empty-emoji">🍽️</div>
               <p>
-                Cart abhi khaali hai! Genie se kaho aur tasty khana add karwao.
+                {activeOrder
+                  ? "Your order is being tracked above. Ask Genie if you'd like to add more!"
+                  : "Your cart is empty. Ask Genie for something tasty!"}
               </p>
             </div>
           ) : (
@@ -153,14 +151,14 @@ export default function CartPanel({
                   </div>
                   {overBudget && (
                     <div className="budget-warning">
-                      Budget se ₹{total - userBudget} upar hai!
+                      ₹{total - userBudget} over your budget!
                     </div>
                   )}
                 </div>
               ) : (
                 <div className="budget-meter">
                   <div className="budget-label-row">
-                    <span>Budget set nahi hai</span>
+                    <span>No budget set</span>
                   </div>
                 </div>
               )}
@@ -173,34 +171,14 @@ export default function CartPanel({
                 onClick={onClearCart}
                 disabled={clearing}
               >
-                {clearing ? "Saaf kar raha hai..." : "Cart saaf karo"}
+                {clearing ? "Clearing..." : "Clear cart"}
               </button>
             </>
           )}
         </div>
 
-        {latestOrder && (
-          <div className="order-status-card">
-            <h4>🛵 Order {latestOrder.order_code || `#${latestOrder.id}`}</h4>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <span
-                className={`order-status-badge ${
-                  latestOrder.status === "CANCELLED" ? "cancelled" : ""
-                }`}
-              >
-                {latestOrder.status}
-              </span>
-              {orderCount > 0 && (
-                <span className="order-nth-tag">
-                  Tumhara {formatOrdinal(orderCount)} order
-                </span>
-              )}
-            </div>
-            <div className="order-status-meta">
-              <span>Code: {latestOrder.order_code || `#${latestOrder.id}`}</span>
-              {latestOrder.total && <strong>₹{latestOrder.total}</strong>}
-            </div>
-          </div>
+        {pastOrders && pastOrders.length > 0 && (
+          <OrderHistoryList orders={pastOrders} onReorder={onReorder} />
         )}
       </aside>
     </>

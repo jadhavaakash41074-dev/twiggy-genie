@@ -246,3 +246,101 @@ def prepare_menu_for_user(
     if limit is not None:
         ordered = ordered[:limit]
     return ordered
+
+
+async def search_dishes(
+    session: AsyncSession,
+    *,
+    city: str | None = None,
+    query: str | None = None,
+    veg_only: bool = False,
+    max_price: int | None = None,
+    min_spice: int | None = None,
+    max_spice: int | None = None,
+    user_diet: str | None = None,
+    user_allergens: Sequence[str] | None = None,
+    user_budget: int | None = None,
+    include_over_budget: bool = False,
+    limit: int = 8,
+) -> list[dict]:
+    """Search dishes across open restaurants in user's city, profile-filtered."""
+    safe_limit = min(max(limit, 1), 20)
+    stmt = (
+        select(Dish, Restaurant)
+        .join(Restaurant, Dish.restaurant_id == Restaurant.id)
+        .where(Restaurant.is_open.is_(True))
+    )
+    if city and city.strip():
+        stmt = stmt.where(func.lower(Restaurant.city) == city.strip().lower())
+    if query and query.strip():
+        stmt = stmt.where(Dish.name.ilike(f"%{query.strip()}%"))
+    if veg_only:
+        stmt = stmt.where(Dish.veg_type == "veg")
+    if max_price is not None:
+        stmt = stmt.where(Dish.price <= max_price)
+    if min_spice is not None:
+        stmt = stmt.where(Dish.spice_level >= min_spice)
+    if max_spice is not None:
+        stmt = stmt.where(Dish.spice_level <= max_spice)
+
+    rows = (await session.execute(stmt)).all()
+    if not rows:
+        return []
+
+    best_by_key: dict[tuple[str, str], tuple[Dish, Restaurant, bool]] = {}
+    for dish, rest in rows:
+        reason = get_dish_unsafe_reason(
+            user_diet,
+            user_allergens,
+            dish.veg_type,
+            dish.jain_friendly,
+            dish.allergens or [],
+        )
+        if reason is not None:
+            continue
+        unit_price = int(round(dish.price))
+        over_budget = user_budget is not None and unit_price > user_budget
+        if over_budget and not include_over_budget:
+            continue
+        key = (rest.id, _dish_dedupe_key(dish.name))
+        existing = best_by_key.get(key)
+        if existing is None or (dish.rating, -unit_price) > (
+            existing[0].rating,
+            -int(round(existing[0].price)),
+        ):
+            best_by_key[key] = (dish, rest, over_budget)
+
+    ordered = sorted(
+        best_by_key.values(),
+        key=lambda tup: (
+            1 if tup[2] else 0,
+            -float(tup[0].rating),
+            int(round(tup[0].price)),
+            tup[0].name.lower(),
+        ),
+    )[:safe_limit]
+
+    results: list[dict] = []
+    for dish, rest, over_budget in ordered:
+        dist_km = compute_distance_km(rest, city)
+        eta_min = compute_eta(rest, city, [dish])
+        results.append(
+            {
+                "id": dish.id,
+                "name": dish.name,
+                "price": int(round(dish.price)),
+                "rating": dish.rating,
+                "is_veg": str(dish.veg_type).strip().lower() == "veg",
+                "veg_type": dish.veg_type,
+                "spice_level": dish.spice_level,
+                "allergens": list(dish.allergens or []),
+                "description": "",
+                "over_budget": over_budget,
+                "restaurant_id": rest.id,
+                "restaurant_name": rest.name,
+                "restaurant_city": rest.city,
+                "distance_km": dist_km,
+                "eta_minutes": eta_min,
+            }
+        )
+    return results

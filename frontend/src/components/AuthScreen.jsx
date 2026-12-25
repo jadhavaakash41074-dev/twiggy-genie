@@ -38,7 +38,7 @@ export default function AuthScreen({ onAuthenticated }) {
       const res = await createDemoToken();
       await onAuthenticated(res.token, { resetSession: true });
     } catch (err) {
-      setError(err.message || "Demo start nahi ho paya. Thodi der baad try karo.");
+      setError(err.message || "Could not start the demo. Please try again.");
     } finally {
       setLoadingDemo(false);
     }
@@ -80,9 +80,9 @@ export default function AuthScreen({ onAuthenticated }) {
             Twiggy <span>Genie</span>
           </h1>
           <p className="hero-tagline">
-            Bolo kya khana hai — Hinglish ya English mein. Genie aapki diet,
-            allergens, city aur budget ka dhyan rakh ke garam-garam khana order
-            karega.
+            Tell Genie what you are craving — in English or Hinglish. It keeps
+            track of your diet, allergens, city, and budget so every order is
+            safe and effortless.
           </p>
 
           <button
@@ -91,7 +91,7 @@ export default function AuthScreen({ onAuthenticated }) {
             onClick={handleDemo}
             disabled={loadingDemo || submitting}
           >
-            {loadingDemo ? "Demo ready ho raha hai..." : "Demo try karo ✨"}
+            {loadingDemo ? "Starting demo..." : "Try the demo ✨"}
           </button>
 
           <div className="demo-meta">
@@ -142,7 +142,7 @@ export default function AuthScreen({ onAuthenticated }) {
                   type="text"
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="Suraj"
+                  placeholder="Your name"
                   required
                 />
               </div>

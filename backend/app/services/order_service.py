@@ -33,7 +33,19 @@ from app.services.restaurant_service import (
 
 CONFIRMATION_TTL_MINUTES = 5
 HIGH_VALUE_THRESHOLD = 2000
+MAX_SIMULATED_DELIVERY_SECONDS = 300  # 5 min demo cap for lifecycle simulation
 _ORDER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+ORDER_STATUS_LABELS = {
+    "PLACED": "Order placed",
+    "ACCEPTED": "Accepted by restaurant",
+    "PREPARING": "Being prepared",
+    "OUT_FOR_DELIVERY": "Out for delivery",
+    "DELIVERED": "Delivered",
+    "CANCELLED": "Cancelled",
+}
+
+TERMINAL_ORDER_STATUSES = frozenset({"DELIVERED", "CANCELLED"})
 
 
 def generate_order_code() -> str:
@@ -113,21 +125,44 @@ def _ensure_utc(dt: datetime) -> datetime:
     return dt
 
 
+def get_status_label(order_status: str) -> str:
+    return ORDER_STATUS_LABELS.get(order_status, order_status)
+
+
+def _simulated_total_seconds(order: Order) -> float:
+    eta_seconds = max(int(order.eta_minutes or 5), 1) * 60
+    return float(min(eta_seconds, MAX_SIMULATED_DELIVERY_SECONDS))
+
+
 def compute_status(order: Order, now: datetime | None = None) -> str:
     if order.status == "CANCELLED":
         return "CANCELLED"
     if now is None:
         now = datetime.now(timezone.utc)
-    elapsed = (_ensure_utc(now) - _ensure_utc(order.placed_at)).total_seconds()
-    if elapsed < 30:
+    elapsed = max(0.0, (_ensure_utc(now) - _ensure_utc(order.placed_at)).total_seconds())
+    total_sim = _simulated_total_seconds(order)
+    ratio = elapsed / total_sim
+    if ratio < 0.05:
         return "PLACED"
-    if elapsed < 90:
+    if ratio < 0.15:
         return "ACCEPTED"
-    if elapsed < 180:
+    if ratio < 0.60:
         return "PREPARING"
-    if elapsed < 300:
+    if ratio < 1.00:
         return "OUT_FOR_DELIVERY"
     return "DELIVERED"
+
+
+def compute_minutes_remaining(order: Order, current_status: str, now: datetime | None = None) -> int:
+    if current_status in TERMINAL_ORDER_STATUSES:
+        return 0
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elapsed = max(0.0, (_ensure_utc(now) - _ensure_utc(order.placed_at)).total_seconds())
+    total_sim = _simulated_total_seconds(order)
+    remaining_ratio = max(0.0, 1.0 - (elapsed / total_sim))
+    eta = max(int(order.eta_minutes or 1), 1)
+    return max(1, math.ceil(eta * remaining_ratio))
 
 
 async def _load_cart_bundle(
@@ -346,9 +381,12 @@ async def place_order(
         order_code=order.order_code or f"TG-{order.id:06d}",
         restaurant_id=order.restaurant_id,
         restaurant_name=restaurant.name,
+        restaurant_city=restaurant.city,
         status=order.status,
+        status_label=get_status_label(order.status),
         total=order.total,
         eta_minutes=order.eta_minutes,
+        minutes_remaining=compute_minutes_remaining(order, order.status, now),
         delivery_address=order.delivery_address,
         delivery_mobile=order.delivery_mobile,
         placed_at=order.placed_at,
@@ -359,9 +397,11 @@ async def place_order(
 async def _build_order_out(
     session: AsyncSession,
     order: Order,
+    now: datetime | None = None,
 ) -> OrderOut:
     restaurant = await session.get(Restaurant, order.restaurant_id)
     restaurant_name = restaurant.name if restaurant is not None else order.restaurant_id
+    restaurant_city = restaurant.city if restaurant is not None else None
     items = (
         await session.execute(
             select(OrderItem)
@@ -374,9 +414,12 @@ async def _build_order_out(
         order_code=order.order_code or f"TG-{order.id:06d}",
         restaurant_id=order.restaurant_id,
         restaurant_name=restaurant_name,
+        restaurant_city=restaurant_city,
         status=order.status,
+        status_label=get_status_label(order.status),
         total=order.total,
         eta_minutes=order.eta_minutes,
+        minutes_remaining=compute_minutes_remaining(order, order.status, now),
         delivery_address=order.delivery_address,
         delivery_mobile=order.delivery_mobile,
         placed_at=order.placed_at,
@@ -388,6 +431,7 @@ async def get_order(
     session: AsyncSession,
     user: User,
     order_id: int | str,
+    now: datetime | None = None,
 ) -> OrderOut:
     order = await _resolve_order(session, order_id)
     if order is None:
@@ -401,16 +445,22 @@ async def get_order(
             detail="Order does not belong to current user",
         )
 
-    new_status = compute_status(order)
+    if now is None:
+        now = datetime.now(timezone.utc)
+    new_status = compute_status(order, now)
     if new_status != order.status:
         order.status = new_status
         await session.commit()
         await session.refresh(order)
 
-    return await _build_order_out(session, order)
+    return await _build_order_out(session, order, now=now)
 
 
-async def list_orders(session: AsyncSession, user: User) -> list[OrderOut]:
+async def list_orders(
+    session: AsyncSession,
+    user: User,
+    now: datetime | None = None,
+) -> list[OrderOut]:
     orders = list(
         (
             await session.execute(
@@ -423,7 +473,8 @@ async def list_orders(session: AsyncSession, user: User) -> list[OrderOut]:
     if not orders:
         return []
 
-    now = datetime.now(timezone.utc)
+    if now is None:
+        now = datetime.now(timezone.utc)
     dirty = False
     for order in orders:
         new_status = compute_status(order, now)
@@ -451,6 +502,7 @@ async def list_orders(session: AsyncSession, user: User) -> list[OrderOut]:
         await session.execute(select(Restaurant).where(Restaurant.id.in_(rest_ids)))
     ).scalars().all()
     rest_names = {r.id: r.name for r in rests}
+    rest_cities = {r.id: r.city for r in rests}
 
     return [
         OrderOut(
@@ -458,9 +510,12 @@ async def list_orders(session: AsyncSession, user: User) -> list[OrderOut]:
             order_code=o.order_code or f"TG-{o.id:06d}",
             restaurant_id=o.restaurant_id,
             restaurant_name=rest_names.get(o.restaurant_id, o.restaurant_id),
+            restaurant_city=rest_cities.get(o.restaurant_id),
             status=o.status,
+            status_label=get_status_label(o.status),
             total=o.total,
             eta_minutes=o.eta_minutes,
+            minutes_remaining=compute_minutes_remaining(o, o.status, now),
             delivery_address=o.delivery_address,
             delivery_mobile=o.delivery_mobile,
             placed_at=o.placed_at,
@@ -474,6 +529,7 @@ async def cancel_order(
     session: AsyncSession,
     user: User,
     order_id: int | str,
+    now: datetime | None = None,
 ) -> OrderOut:
     order = await _resolve_order(session, order_id)
     if order is None:
@@ -487,17 +543,29 @@ async def cancel_order(
             detail="Order does not belong to current user",
         )
 
-    now = datetime.now(timezone.utc)
+    if now is None:
+        now = datetime.now(timezone.utc)
+    old_status = order.status
     new_status = compute_status(order, now)
     if new_status != order.status:
         order.status = new_status
 
     if order.status not in ("PLACED", "ACCEPTED"):
-        if new_status != "CANCELLED":
+        if new_status != old_status:
             await session.commit()
+        if order.status == "PREPARING":
+            detail = "Your order is being prepared and can no longer be cancelled."
+        elif order.status == "OUT_FOR_DELIVERY":
+            detail = "Your order is already out for delivery and can no longer be cancelled."
+        elif order.status == "DELIVERED":
+            detail = "Your order has already been delivered and cannot be cancelled."
+        elif order.status == "CANCELLED":
+            detail = "Your order has already been cancelled."
+        else:
+            detail = f"Cannot cancel order in status '{order.status}'"
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Cannot cancel order in status '{order.status}'",
+            detail=detail,
         )
 
     order.status = "CANCELLED"
@@ -505,4 +573,4 @@ async def cancel_order(
     await session.commit()
     await session.refresh(order)
 
-    return await _build_order_out(session, order)
+    return await _build_order_out(session, order, now=now)

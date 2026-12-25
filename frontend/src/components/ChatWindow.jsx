@@ -1,19 +1,20 @@
 import React, { useEffect, useRef, useState } from "react";
+import { transliterateToRoman } from "../utils/transliterate.js";
 import ResultCards from "./ResultCards.jsx";
 import ToolTrace from "./ToolTrace.jsx";
 
 const SUGGESTIONS = [
-  "Spicy kuch",
+  "Something spicy",
   "South Indian",
   "Biryani",
-  "Halka khana",
+  "Light meal",
 ];
 
 const BUDGET_CHIPS = [
   { label: "₹300", value: "300" },
   { label: "₹500", value: "500" },
   { label: "₹1000", value: "1000" },
-  { label: "Koi limit nahi", value: "Koi limit nahi" },
+  { label: "No limit", value: "No limit" },
 ];
 
 function extractLastCraving(messages) {
@@ -25,12 +26,19 @@ function extractLastCraving(messages) {
     if (!text) continue;
     if (
       lower.includes("menu dikhao") ||
+      lower.includes("show menu") ||
+      lower.includes("show the menu") ||
       lower.includes("poora menu") ||
+      lower.includes("full menu") ||
       lower.includes("aur dishes") ||
+      lower.includes("more dishes") ||
       lower.includes("haan confirm") ||
+      lower.includes("yes, confirm") ||
       lower.includes("ruko") ||
+      lower.includes("hold on") ||
       /^\d+$/.test(text) ||
-      lower === "koi limit nahi"
+      lower === "koi limit nahi" ||
+      lower === "no limit"
     ) {
       continue;
     }
@@ -108,12 +116,14 @@ function SimpleMarkdown({ text }) {
 export default function ChatWindow({
   user,
   messages,
+  hasDeliveredOrder,
   streaming,
   error,
   onSend,
   onRetry,
   onAddDish,
   onPreviewDecision,
+  voice,
 }) {
   const [input, setInput] = useState("");
   const scrollRef = useRef(null);
@@ -125,9 +135,18 @@ export default function ChatWindow({
     }
   }, [messages, streaming]);
 
+  // Wire live interim transcript from speech recognition into the input box (always Roman).
+  useEffect(() => {
+    if (voice && typeof voice.interimText === "string" && voice.listening) {
+      setInput(transliterateToRoman(voice.interimText));
+    }
+  }, [voice?.interimText, voice?.listening]);
+
   function submitMessage(text) {
-    const trimmed = text.trim();
+    const trimmed = transliterateToRoman(text.trim());
     if (!trimmed || streaming) return;
+    voice?.stopSpeaking?.();
+    voice?.stopListening?.();
     setInput("");
     onSend(trimmed);
   }
@@ -157,6 +176,13 @@ export default function ChatWindow({
     lastMsg?.role === "assistant" &&
     /kitne ke andar|budget/i.test(String(lastMsg.content || ""));
 
+  const lastAssistantId = (() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].role === "assistant") return messages[i].id;
+    }
+    return null;
+  })();
+
   return (
     <section className="chat-panel">
       <div className="chat-scroll" ref={scrollRef}>
@@ -167,25 +193,36 @@ export default function ChatWindow({
             </div>
             <div className="bubble greeting-bubble">
               <p className="md-p">
-                <strong>Namaste {user?.name || "Foodie"}! 👋</strong>
+                <strong>Hi {user?.name || "there"}! 👋</strong>
               </p>
               <p className="md-p">
-                Main Genie hoon —{" "}
-                <strong>{user?.city || "aapki city"}</strong> mein{" "}
-                <strong>{user?.diet || "tasty"}</strong> options ready hain.
-                Aaj kya khane ka mann hai?
+                What are you craving today? I have{" "}
+                <strong>{user?.diet || "tasty"}</strong> options ready in{" "}
+                <strong>{user?.city || "your city"}</strong>.
               </p>
             </div>
           </div>
         )}
 
-        {messages.map((msg) => (
-          <div key={msg.id} className={`msg-row ${msg.role}`}>
-            {msg.role === "assistant" && (
-              <div className="avatar" aria-hidden="true">
-                🪔
-              </div>
-            )}
+        {messages.map((msg) => {
+          const isSpeakingThis =
+            voice?.speaking && msg.role === "assistant" && msg.id === lastAssistantId;
+          return (
+            <div key={msg.id} className={`msg-row ${msg.role}`}>
+              {msg.role === "assistant" && (
+                <div className={`avatar-wrap ${isSpeakingThis ? "speaking" : ""}`}>
+                  <div className="avatar" aria-hidden="true">
+                    🪔
+                  </div>
+                  {isSpeakingThis && (
+                    <span className="voice-eq" aria-label="Genie is speaking">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                  )}
+                </div>
+              )}
             <div style={{ minWidth: 0, maxWidth: "100%" }}>
               {msg.role === "assistant" && msg.toolSteps?.length > 0 && (
                 <>
@@ -206,27 +243,36 @@ export default function ChatWindow({
                 <div className="bubble">
                   {msg.role === "assistant" ? (
                     <>
-                      <SimpleMarkdown text={msg.content} />
+                      <SimpleMarkdown text={transliterateToRoman(msg.content)} />
                       {msg.streaming && <span className="typing-cursor" />}
                     </>
                   ) : (
-                    msg.content
+                    transliterateToRoman(msg.content)
                   )}
                 </div>
               )}
             </div>
           </div>
-        ))}
+          );
+        })}
       </div>
 
-      {error && (
+      {(error || voice?.voiceError) && (
         <div className="chat-error-bar">
-          <span>⚠️ {error}</span>
-          {onRetry && (
+          <span>⚠️ {error || voice?.voiceError}</span>
+          {error && onRetry ? (
             <button type="button" className="retry-btn" onClick={onRetry}>
               Retry
             </button>
-          )}
+          ) : voice?.voiceError ? (
+            <button
+              type="button"
+              className="retry-btn"
+              onClick={() => voice.setVoiceError("")}
+            >
+              OK
+            </button>
+          ) : null}
         </div>
       )}
 
@@ -248,6 +294,29 @@ export default function ChatWindow({
 
       {messages.length === 0 && (
         <div className="suggestions">
+          <button
+            type="button"
+            className="suggestion-chip voice-chip"
+            disabled={streaming}
+            title={
+              voice?.recognitionSupported
+                ? "Click to order by voice"
+                : "Voice works in Chrome"
+            }
+            onClick={() => voice?.startListening?.()}
+          >
+            🎤 Order by voice
+          </button>
+          {hasDeliveredOrder && (
+            <button
+              type="button"
+              className="suggestion-chip usual-chip"
+              disabled={streaming}
+              onClick={() => submitMessage("Order my usual")}
+            >
+              ⭐ Order my usual
+            </button>
+          )}
           {SUGGESTIONS.map((s) => (
             <button
               key={s}
@@ -274,9 +343,30 @@ export default function ChatWindow({
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Message Genie... (e.g. Veg dosa dikhao)"
+          placeholder={
+            voice?.listening
+              ? "Listening... speak now!"
+              : "Message Genie... (e.g. Show me veg dosa)"
+          }
           disabled={streaming}
         />
+        <button
+          type="button"
+          className={`mic-btn ${voice?.listening ? "listening" : ""}`}
+          disabled={streaming}
+          aria-label={voice?.listening ? "Stop listening" : "Start voice input"}
+          aria-pressed={Boolean(voice?.listening)}
+          title={
+            !voice?.recognitionSupported
+              ? "Voice works in Chrome"
+              : voice?.listening
+                ? "Listening... click to stop"
+                : "Order by voice"
+          }
+          onClick={() => voice?.toggleListening?.()}
+        >
+          {voice?.listening ? "⏹" : "🎤"}
+        </button>
         <button
           type="submit"
           className="send-btn"

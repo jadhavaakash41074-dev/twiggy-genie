@@ -239,6 +239,7 @@ async def test_agent_chat_fake_tool_calling_flow_and_token_forwarding():
         "set_cart_quantity",
         "clear_cart",
         "save_budget",
+        "search_dishes",
     }
     assert result.session_id == "sess-flow-1"
     assert "Chaat Hub 1" in result.reply
@@ -1341,7 +1342,7 @@ async def test_gemini_rate_limit_retries_once_then_hinglish(monkeypatch):
     )
 
     assert fake_llm.attempts == 2
-    assert result.reply == "Thodi der ruko, Genie ki limit lag gayi hai, 1 minute me dobara try karo."
+    assert result.reply == "Genie is a bit busy right now. Please try again in a minute."
     assert "RuntimeError" not in result.reply
 
 
@@ -1438,7 +1439,10 @@ async def test_search_restaurants_location_fields_in_service_and_sse():
 def test_system_prompt_has_budget_asking_and_restaurant_first_rules():
     from app.services.agent_service import GENIE_SYSTEM_PROMPT
 
-    assert "Kitne ke andar mangana hai? 300, 500, ya 1000?" in GENIE_SYSTEM_PROMPT
+    assert "What's your budget for this meal? Around ₹300, ₹500, or ₹1,000?" in GENIE_SYSTEM_PROMPT
+    assert "Default to clear, natural, professional English" in GENIE_SYSTEM_PROMPT
+    assert "Hinglish" in GENIE_SYSTEM_PROMPT
+    assert "NEVER use Devanagari script" in GENIE_SYSTEM_PROMPT
     assert "Do NOT call get_menu in the same turn" in GENIE_SYSTEM_PROMPT
     assert "save_budget" in GENIE_SYSTEM_PROMPT
     assert "min_spice=2" in GENIE_SYSTEM_PROMPT
@@ -1753,6 +1757,636 @@ async def test_startup_migration_skips_budget_alter_when_column_missing(monkeypa
     res = await migrations.run_startup_migrations(_FakeEngine())
     assert res["budget_nullable_checked"] is False
     assert all("DROP NOT NULL" not in s for s in executed_sql)
+
+
+@pytest.mark.asyncio
+async def test_search_dishes_filters_city_diet_allergen_and_returns_restaurant_info():
+    from app.models.restaurant import Dish, Restaurant
+    from app.services.restaurant_service import search_dishes
+
+    r_blr = Restaurant(
+        id="R010",
+        name="Chaap Junction",
+        city="Bengaluru",
+        cuisine="North Indian",
+        description="Smoky tandoor.",
+        lat=12.978,
+        lng=77.600,
+        rating=4.6,
+        open_hours="11:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    r_del = Restaurant(
+        id="R099",
+        name="Delhi Chaap",
+        city="Delhi",
+        cuisine="North Indian",
+        description="Delhi special.",
+        lat=28.61,
+        lng=77.21,
+        rating=4.9,
+        open_hours="11:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    d_safe = Dish(
+        id="D100",
+        restaurant_id="R010",
+        name="Malai Soya Chaap",
+        veg_type="veg",
+        jain_friendly=False,
+        spice_level=2,
+        allergens=[],
+        price=240.0,
+        prep_minutes=15,
+        rating=4.7,
+    )
+    d_peanut = Dish(
+        id="D101",
+        restaurant_id="R010",
+        name="Peanut Soya Chaap",
+        veg_type="veg",
+        jain_friendly=False,
+        spice_level=2,
+        allergens=["peanut"],
+        price=220.0,
+        prep_minutes=15,
+        rating=4.9,
+    )
+    d_nonveg = Dish(
+        id="D102",
+        restaurant_id="R010",
+        name="Chicken Soya Chaap",
+        veg_type="nonveg",
+        jain_friendly=False,
+        spice_level=3,
+        allergens=[],
+        price=280.0,
+        prep_minutes=18,
+        rating=4.8,
+    )
+    d_delhi = Dish(
+        id="D103",
+        restaurant_id="R099",
+        name="Classic Soya Chaap",
+        veg_type="veg",
+        jain_friendly=False,
+        spice_level=2,
+        allergens=[],
+        price=200.0,
+        prep_minutes=15,
+        rating=4.8,
+    )
+
+    captured_sql: list[str] = []
+
+    class _FakeDishSearchSession:
+        async def execute(self, stmt):
+            compiled = str(stmt.compile()).lower()
+            captured_sql.append(compiled)
+            # Simulate city filter + query filter as DB would do
+            rows = [(d_safe, r_blr), (d_peanut, r_blr), (d_nonveg, r_blr)]
+            return SimpleNamespace(all=lambda: rows)
+
+    results = await search_dishes(
+        _FakeDishSearchSession(),
+        city="Bengaluru",
+        query="soya chaap",
+        user_diet="veg",
+        user_allergens=["peanuts"],
+        user_budget=300,
+        limit=8,
+    )
+
+    assert len(captured_sql) == 1
+    assert "restaurants.is_open" in captured_sql[0]
+    assert "lower(restaurants.city)" in captured_sql[0]
+    assert "ilike" in captured_sql[0] or "lower(dishes.name) like lower(" in captured_sql[0]
+
+    # Only safe Bengaluru veg dish without peanut survives
+    assert [d["id"] for d in results] == ["D100"]
+    item = results[0]
+    assert item["restaurant_id"] == "R010"
+    assert item["restaurant_name"] == "Chaap Junction"
+    assert item["restaurant_city"] == "Bengaluru"
+    assert isinstance(item["distance_km"], float)
+    assert isinstance(item["eta_minutes"], int)
+    assert item["is_veg"] is True
+    assert d_delhi.id not in [d["id"] for d in results]
+
+
+def test_system_prompt_has_dish_first_and_no_loop_rules():
+    from app.services.agent_service import GENIE_SYSTEM_PROMPT
+
+    lower = GENIE_SYSTEM_PROMPT.lower()
+    assert "search_dishes" in GENIE_SYSTEM_PROMPT
+    assert "dish-first rule" in lower
+    assert "no-loop rule" in lower
+    assert "at most once" in lower
+    assert "never loop 3-4 empty searches" in lower
+
+
+@pytest.mark.asyncio
+async def test_stream_search_dishes_emits_structured_data():
+    from langchain_core.messages import AIMessageChunk
+
+    from app.services.agent_service import stream_agent_turn
+
+    user = _make_user(960, city="Bengaluru")
+    fake_rows = [
+        {
+            "id": "D100",
+            "name": "Malai Soya Chaap",
+            "price": 240,
+            "rating": 4.7,
+            "is_veg": True,
+            "veg_type": "veg",
+            "spice_level": 2,
+            "allergens": [],
+            "description": "",
+            "over_budget": False,
+            "restaurant_id": "R010",
+            "restaurant_name": "Chaap Junction",
+            "restaurant_city": "Bengaluru",
+            "distance_km": 1.2,
+            "eta_minutes": 24,
+        }
+    ]
+    fake_llm = _FakeStreamingLLM(
+        [
+            [
+                AIMessageChunk(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "search_dishes",
+                            "args": {"query": "soya chaap"},
+                            "id": "c_sd_1",
+                            "type": "tool_call",
+                        }
+                    ],
+                )
+            ],
+            [AIMessageChunk(content="Chaap Junction pe Malai Soya Chaap mila!")],
+        ]
+    )
+    captured: dict[str, Any] = {}
+    with patch(
+        "app.services.agent_service.restaurant_service.search_dishes",
+        new=AsyncMock(return_value=fake_rows),
+    ):
+        events = [
+            ev
+            async for ev in stream_agent_turn(
+                db=_mock_db(),
+                user=user,
+                user_token="tok-960",
+                message="soya chaap jaisa kuch",
+                session_id="sess-sd-stream",
+                mcp_url="http://127.0.0.1:8000/mcp",
+                llm=fake_llm,
+                mcp_client_factory=_make_mcp_factory(captured),
+            )
+        ]
+
+    sd_res = next(e for e in events if e["type"] == "tool_result" and e["tool"] == "search_dishes")
+    assert sd_res["summary"] == "Returned 1 item(s)"
+    assert sd_res["data"][0]["restaurant_name"] == "Chaap Junction"
+    assert sd_res["data"][0]["distance_km"] == 1.2
+    assert sd_res["data"][0]["eta_minutes"] == 24
+
+
+def test_order_lifecycle_simulator_eta_scaled_and_capped():
+    from datetime import datetime, timedelta, timezone
+
+    from app.models.order import Order
+    from app.services import order_service
+
+    base = datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone.utc)
+
+    # eta_minutes=25 -> capped at 300s (5 min) simulation
+    # Thresholds: <15s PLACED, <45s ACCEPTED, <180s PREPARING, <300s OUT_FOR_DELIVERY, >=300s DELIVERED
+    order = Order(
+        id=1,
+        order_code="TG-SIM001",
+        user_id=1,
+        restaurant_id="R001",
+        status="PLACED",
+        total=250,
+        eta_minutes=25,
+        placed_at=base,
+    )
+    assert order_service.compute_status(order, base + timedelta(seconds=0)) == "PLACED"
+    assert order_service.compute_status(order, base + timedelta(seconds=10)) == "PLACED"
+    assert order_service.compute_status(order, base + timedelta(seconds=20)) == "ACCEPTED"
+    assert order_service.compute_status(order, base + timedelta(seconds=60)) == "PREPARING"
+    assert order_service.compute_status(order, base + timedelta(seconds=200)) == "OUT_FOR_DELIVERY"
+    assert order_service.compute_status(order, base + timedelta(seconds=300)) == "DELIVERED"
+
+    assert order_service.compute_minutes_remaining(order, "PLACED", base) == 25
+    assert order_service.compute_minutes_remaining(order, "PREPARING", base + timedelta(seconds=150)) == 13
+    assert order_service.compute_minutes_remaining(order, "DELIVERED", base + timedelta(seconds=300)) == 0
+
+    # Short ETA (2 min = 120s) scales proportionally instead of using 300s
+    short_order = Order(
+        id=2,
+        order_code="TG-SIM002",
+        user_id=1,
+        restaurant_id="R001",
+        status="PLACED",
+        total=150,
+        eta_minutes=2,
+        placed_at=base,
+    )
+    # 120s: 5%=6s, 15%=18s, 60%=72s, 100%=120s
+    assert order_service.compute_status(short_order, base + timedelta(seconds=5)) == "PLACED"
+    assert order_service.compute_status(short_order, base + timedelta(seconds=10)) == "ACCEPTED"
+    assert order_service.compute_status(short_order, base + timedelta(seconds=25)) == "PREPARING"
+    assert order_service.compute_status(short_order, base + timedelta(seconds=80)) == "OUT_FOR_DELIVERY"
+    assert order_service.compute_status(short_order, base + timedelta(seconds=120)) == "DELIVERED"
+
+    # CANCELLED is always terminal
+    short_order.status = "CANCELLED"
+    assert order_service.compute_status(short_order, base + timedelta(seconds=500)) == "CANCELLED"
+    assert order_service.compute_minutes_remaining(short_order, "CANCELLED", base + timedelta(seconds=10)) == 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_allowed_in_placed_blocked_after_preparing():
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi import HTTPException
+
+    from app.models.order import Order
+    from app.models.restaurant import Restaurant
+    from app.services import order_service
+
+    user = _make_user(970)
+    rest = Restaurant(
+        id="R010",
+        name="Spice Garden",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.97,
+        lng=77.59,
+        rating=4.5,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    base = datetime.now(timezone.utc)
+    orders_map: dict[str, Order] = {
+        "TG-CAN001": Order(
+            id=11,
+            order_code="TG-CAN001",
+            user_id=user.id,
+            restaurant_id="R010",
+            status="PLACED",
+            total=250,
+            eta_minutes=20,
+            placed_at=base - timedelta(seconds=5),
+        ),
+        "TG-CAN002": Order(
+            id=12,
+            order_code="TG-CAN002",
+            user_id=user.id,
+            restaurant_id="R010",
+            status="PLACED",
+            total=320,
+            eta_minutes=20,
+            placed_at=base - timedelta(seconds=90),  # 30% of 300s -> PREPARING
+        ),
+    }
+
+    class _FakeCancelDB:
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "FROM order_items" in sql:
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+            params = stmt.compile().params
+            code = next((str(v).upper() for v in params.values() if isinstance(v, str)), "")
+            return SimpleNamespace(scalar_one_or_none=lambda: orders_map.get(code))
+
+        async def get(self, model, pk):
+            if getattr(model, "__name__", "") == "Restaurant":
+                return rest
+            return None
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    db = _FakeCancelDB()
+
+    cancelled = await order_service.cancel_order(db, user, "TG-CAN001", now=base)
+    assert cancelled.status == "CANCELLED"
+    assert cancelled.status_label == "Cancelled"
+
+    with pytest.raises(HTTPException) as exc_info:
+        await order_service.cancel_order(db, user, "TG-CAN002", now=base)
+    assert exc_info.value.status_code == 400
+    assert "being prepared" in str(exc_info.value.detail).lower()
+    assert orders_map["TG-CAN002"].status == "PREPARING"
+
+
+@pytest.mark.asyncio
+async def test_orders_list_and_get_owner_isolation():
+    from datetime import datetime, timezone
+
+    from app.models.order import Order
+    from app.models.restaurant import Restaurant
+
+    user_a = _make_user(981)
+    user_b = _make_user(982)
+    rest = Restaurant(
+        id="R010",
+        name="Spice Garden",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.97,
+        lng=77.59,
+        rating=4.5,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    order_a = Order(
+        id=21,
+        order_code="TG-OWNER1",
+        user_id=user_a.id,
+        restaurant_id="R010",
+        status="PLACED",
+        total=200,
+        eta_minutes=20,
+        placed_at=datetime.now(timezone.utc),
+    )
+
+    class _OwnerDB:
+        async def execute(self, stmt):
+            sql = str(stmt)
+            params = stmt.compile().params
+            if "FROM order_items" in sql:
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+            if "FROM restaurants" in sql:
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [rest]))
+            if "WHERE upper(orders.order_code)" in sql:
+                code = next((str(v).upper() for v in params.values() if isinstance(v, str)), "")
+                found = order_a if code == order_a.order_code else None
+                return SimpleNamespace(scalar_one_or_none=lambda: found)
+            if "FROM orders" in sql:
+                uid = next((v for v in params.values() if isinstance(v, int)), None)
+                rows = [order_a] if uid == user_a.id else []
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: rows))
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        async def get(self, model, pk):
+            if getattr(model, "__name__", "") == "Restaurant":
+                return rest
+            return None
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    async def _override_db():
+        yield _OwnerDB()
+
+    transport = httpx.ASGITransport(app=app)
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        # User A sees own order
+        app.dependency_overrides[get_current_user] = lambda: user_a
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            list_a = await client.get("/api/orders")
+            assert list_a.status_code == 200
+            assert [o["order_code"] for o in list_a.json()] == ["TG-OWNER1"]
+
+        # User B does NOT see User A's order in list and gets 403 on direct GET
+        app.dependency_overrides[get_current_user] = lambda: user_b
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            list_b = await client.get("/api/orders")
+            assert list_b.status_code == 200
+            assert list_b.json() == []
+
+            get_b = await client.get("/api/orders/TG-OWNER1")
+            assert get_b.status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_track_order_mcp_returns_computed_status_and_order_code(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from app.mcp_server import server as mcp_srv
+    from app.models.order import Order
+    from app.models.restaurant import Restaurant
+
+    user = _make_user(990)
+    rest = Restaurant(
+        id="R010",
+        name="Spice Garden",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.97,
+        lng=77.59,
+        rating=4.5,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    order = Order(
+        id=31,
+        order_code="TG-MCP777",
+        user_id=user.id,
+        restaurant_id="R010",
+        status="PLACED",
+        total=340,
+        eta_minutes=20,
+        placed_at=datetime.now(timezone.utc) - timedelta(seconds=200),  # 66% -> OUT_FOR_DELIVERY
+    )
+
+    class _FakeSessionCtx:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "FROM order_items" in sql:
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+            return SimpleNamespace(scalar_one_or_none=lambda: order)
+
+        async def get(self, model, pk):
+            if getattr(model, "__name__", "") == "Restaurant":
+                return rest
+            return None
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    monkeypatch.setattr(mcp_srv, "AsyncSessionLocal", lambda: _FakeSessionCtx())
+    monkeypatch.setattr(mcp_srv, "_authenticate", AsyncMock(return_value=user))
+
+    tracked = await mcp_srv.track_order("TG-MCP777")
+    assert tracked.order_code == "TG-MCP777"
+    assert tracked.status == "OUT_FOR_DELIVERY"
+    assert tracked.status_label == "Out for delivery"
+    assert tracked.restaurant_name == "Spice Garden"
+    assert tracked.restaurant_city == "Bengaluru"
+    assert tracked.minutes_remaining > 0
+    assert tracked.eta_minutes == 20
+
+
+def test_system_prompt_injects_recent_order_history():
+    from datetime import datetime, timezone
+
+    from app.schemas.order import OrderItemOut, OrderOut
+    from app.services.agent_service import _format_user_context
+
+    user = _make_user(995)
+    recent = [
+        OrderOut(
+            id=1,
+            order_code="TG-USUAL1",
+            restaurant_id="R010",
+            restaurant_name="Spice Garden",
+            restaurant_city="Bengaluru",
+            status="DELIVERED",
+            status_label="Delivered",
+            total=240,
+            eta_minutes=20,
+            minutes_remaining=0,
+            placed_at=datetime.now(timezone.utc),
+            items=[
+                OrderItemOut(
+                    dish_id="D0001",
+                    dish_name="Masala Dosa",
+                    unit_price=120,
+                    quantity=2,
+                    line_total=240,
+                )
+            ],
+        )
+    ]
+    ctx = _format_user_context(user, cart=None, latest_order=recent[0], recent_orders=recent)
+    assert "Recent Order History" in ctx
+    assert "TG-USUAL1" in ctx
+    assert "2x Masala Dosa" in ctx
+    assert "dish_id=D0001" in ctx
+
+
+def test_build_spoken_summary_long_list_order_and_error():
+    from app.services.agent_service import build_spoken_summary
+
+    long_reply = (
+        "🍽️ Yeh rahe aapke **3 best South Indian options** (rating 4.7, ETA 25 min):\n"
+        "- **Desi Kitchen 74** — ⭐ 4.7/5, 2.4 km door, ₹240, 22 min\n"
+        "- **Udupi Hub 12** — ⭐ 4.5/5, 3.8 km door, ₹190, 28 min\n"
+        "- **Dosa Plaza 9** — ⭐ 4.3/5, 4.9 km door, ₹210, 31 min\n"
+        "Kaunsa try karna hai?"
+    )
+
+    # Without tool data (fallback parses prose + question)
+    fallback = build_spoken_summary(long_reply)
+    assert len(fallback) <= 200
+    assert "**" not in fallback
+    assert "🍽️" not in fallback
+    assert "4.7" not in fallback
+    assert fallback.endswith("?")
+
+    # With search_restaurants tool data
+    rest_spoken = build_spoken_summary(
+        long_reply,
+        [
+            (
+                "search_restaurants",
+                [
+                    {"name": "Udupi Hub 12", "distance_km": 3.8},
+                    {"name": "Desi Kitchen 74", "distance_km": 2.4},
+                    {"name": "Dosa Plaza 9", "distance_km": 4.9},
+                ],
+                False,
+            )
+        ],
+    )
+    assert len(rest_spoken) <= 200
+    assert "Found 3 options" in rest_spoken
+    assert "Desi Kitchen 74" in rest_spoken
+    assert "4.7" not in rest_spoken
+    assert rest_spoken.endswith("?")
+
+    # Order placed spoken contains code and ETA, short
+    order_spoken = build_spoken_summary(
+        "🎉 Order placed! Order code **TG-AB12CD**, total ₹280, ETA 30 min.",
+        [("place_order", {"order_code": "TG-AB12CD", "eta_minutes": 30}, False)],
+    )
+    assert len(order_spoken) <= 200
+    assert "TG-AB12CD" in order_spoken
+    assert "30" in order_spoken
+    assert "🎉" not in order_spoken
+
+    # Guardrail error spoken is short and clear
+    err_spoken = build_spoken_summary(
+        "Oops, yeh dish nahi add ho sakti.",
+        [("add_to_cart", "Allergen violation: dish contains peanut", True)],
+    )
+    assert len(err_spoken) <= 200
+    assert "peanut" in err_spoken.lower()
+
+
+@pytest.mark.asyncio
+async def test_stream_done_event_includes_spoken():
+    from langchain_core.messages import AIMessageChunk
+
+    from app.services.agent_service import stream_agent_turn
+
+    fake_llm = _FakeStreamingLLM(
+        [
+            [
+                AIMessageChunk(
+                    content="",
+                    tool_calls=[
+                        {"name": "search_restaurants", "args": {"veg_only": True}, "id": "c_sp1", "type": "tool_call"}
+                    ],
+                )
+            ],
+            [AIMessageChunk(content="Found Chaat Hub 1! Which one would you like?")],
+        ]
+    )
+    captured: dict[str, Any] = {}
+    events = [
+        ev
+        async for ev in stream_agent_turn(
+            db=_mock_db(),
+            user=_make_user(998),
+            user_token="tok-998",
+            message="veg",
+            session_id="sess-spoken",
+            mcp_url="http://127.0.0.1:8000/mcp",
+            llm=fake_llm,
+            mcp_client_factory=_make_mcp_factory(captured),
+        )
+    ]
+    done_ev = events[-1]
+    assert done_ev["type"] == "done"
+    assert "spoken" in done_ev
+    assert 0 < len(done_ev["spoken"]) <= 200
+    assert "Chaat Hub 1" in done_ev["spoken"]
+    assert done_ev["spoken"].endswith("?")
 
 
 

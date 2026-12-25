@@ -114,6 +114,24 @@ export async function fetchOrders(token) {
   return parseJsonOrError(resp);
 }
 
+export async function fetchOrderByRef(token, orderRef) {
+  const resp = await fetch(`/api/orders/${encodeURIComponent(orderRef)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  return parseJsonOrError(resp);
+}
+
+export async function cancelOrderApi(token, orderRef) {
+  const resp = await fetch(
+    `/api/orders/${encodeURIComponent(orderRef)}/cancel`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+  return parseJsonOrError(resp);
+}
+
 export async function streamAgentChat({ token, message, sessionId, onEvent, signal }) {
   const resp = await fetch("/api/agent/chat/stream", {
     method: "POST",

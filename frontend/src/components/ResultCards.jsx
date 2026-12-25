@@ -1,24 +1,24 @@
 import React, { useState } from "react";
 
 function friendlyCartError(message) {
-  const raw = String(message || "Add nahi ho paya");
+  const raw = String(message || "Could not add item.");
   const lower = raw.toLowerCase();
   if (lower.includes("allergen")) {
-    return `Oops, yeh safe nahi hai — ${raw}`;
+    return `Not safe for your allergies — ${raw}`;
   }
   if (lower.includes("diet")) {
-    return `Aapki diet se match nahi karta — ${raw}`;
+    return `Does not match your diet — ${raw}`;
   }
   if (lower.includes("closed")) {
-    return "Yeh restaurant abhi band hai. Koi open option try karo!";
+    return "This restaurant is currently closed. Please try an open option.";
   }
   if (lower.includes("another restaurant")) {
-    return "Cart mein doosre restaurant ka item hai. Pehle 'Cart saaf karo' dabao.";
+    return "Your cart has items from another restaurant. Please clear your cart first.";
   }
   if (lower.includes("city")) {
-    return `Yeh aapki city se bahar hai — ${raw}`;
+    return `Outside your delivery city — ${raw}`;
   }
-  return `Add nahi ho paya: ${raw}`;
+  return `Could not add item: ${raw}`;
 }
 
 function SpiceIndicator({ level }) {
@@ -41,23 +41,23 @@ function VegDot({ vegType, isVeg }) {
 function formatLocationLine(city, distanceKm, etaMinutes) {
   const parts = [];
   if (city) parts.push(`📍 ${city}`);
-  if (typeof distanceKm === "number") parts.push(`${distanceKm.toFixed(1)} km door`);
+  if (typeof distanceKm === "number") parts.push(`${distanceKm.toFixed(1)} km away`);
   if (typeof etaMinutes === "number") parts.push(`${etaMinutes} min`);
   return parts.join(" • ");
 }
 
 function buildMenuPrompt(rest, lastCraving) {
-  const base = `${rest.name} (${rest.id}) ka menu dikhao`;
+  const base = `Show the menu for ${rest.name} (${rest.id})`;
   const craving = String(lastCraving || "").trim();
   if (!craving) return base;
   const lower = craving.toLowerCase();
   if (lower.includes("spicy") || lower.includes("teekha") || lower.includes("masaledar")) {
-    return `${base}, spicy dishes pehle`;
+    return `${base}, spicy dishes first`;
   }
   if (lower.includes("halka") || lower.includes("mild") || lower.includes("light")) {
-    return `${base}, halka aur mild dishes pehle`;
+    return `${base}, light and mild dishes first`;
   }
-  return `${base}, ${craving} ke hisaab se`;
+  return `${base}, matching ${craving}`;
 }
 
 function RestaurantCard({ rest, disabled, onOpenMenu }) {
@@ -93,7 +93,7 @@ function RestaurantCard({ rest, disabled, onOpenMenu }) {
         disabled={disabled}
         onClick={() => onOpenMenu(rest)}
       >
-        Menu dekho
+        View menu
       </button>
     </article>
   );
@@ -106,11 +106,14 @@ function splitDishVariant(name) {
   return { baseName: match[1].trim(), variant: match[2].trim() };
 }
 
-function DishCard({ dish, onAddDish }) {
+function DishCard({ dish, onAddDish, showRestaurant = false }) {
   const [adding, setAdding] = useState(false);
   const [addedFlash, setAddedFlash] = useState(false);
   const [cardError, setCardError] = useState("");
   const { baseName, variant } = splitDishVariant(dish.name);
+  const dishLoc = showRestaurant
+    ? formatLocationLine(dish.restaurant_city, dish.distance_km, dish.eta_minutes)
+    : "";
 
   async function handleAdd() {
     setCardError("");
@@ -128,6 +131,12 @@ function DishCard({ dish, onAddDish }) {
 
   return (
     <article className={`food-card dish-card ${dish.over_budget ? "over-budget-card" : ""}`}>
+      {showRestaurant && dish.restaurant_name && (
+        <div className="dish-rest-badge">
+          <span className="dish-rest-name">🍽️ {dish.restaurant_name}</span>
+          {dishLoc && <span className="dish-rest-loc">{dishLoc}</span>}
+        </div>
+      )}
       <div className="food-card-top">
         <div className="dish-title-row">
           <VegDot vegType={dish.veg_type} isVeg={dish.is_veg} />
@@ -143,7 +152,7 @@ function DishCard({ dish, onAddDish }) {
         <span>⭐ {Number(dish.rating || 0).toFixed(1)}</span>
         <SpiceIndicator level={dish.spice_level} />
         {dish.over_budget && (
-          <span className="allergen-pill">Budget se upar</span>
+          <span className="allergen-pill">Over budget</span>
         )}
       </div>
 
@@ -214,7 +223,7 @@ function BillConfirmCard({ data, decision, streaming, onConfirm, onCancel }) {
       <div className="bill-address">
         <span>📍 </span>
         {data.address_missing ? (
-          <span className="bill-warn">Address abhi missing hai — Genie ko bhejo</span>
+          <span className="bill-warn">Delivery address is missing — please share it with Genie</span>
         ) : (
           <span>{data.delivery_address}</span>
         )}
@@ -222,7 +231,7 @@ function BillConfirmCard({ data, decision, streaming, onConfirm, onCancel }) {
 
       {data.mobile_missing && (
         <div className="bill-address">
-          <span className="bill-warn">📱 Mobile number abhi missing hai</span>
+          <span className="bill-warn">📱 Mobile number is missing</span>
         </div>
       )}
 
@@ -233,7 +242,7 @@ function BillConfirmCard({ data, decision, streaming, onConfirm, onCancel }) {
           disabled={locked}
           onClick={onConfirm}
         >
-          ✅ Haan, order karo
+          ✅ Yes, place order
         </button>
         <button
           type="button"
@@ -241,15 +250,15 @@ function BillConfirmCard({ data, decision, streaming, onConfirm, onCancel }) {
           disabled={locked}
           onClick={onCancel}
         >
-          ❌ Ruko
+          ❌ Hold on
         </button>
       </div>
 
       {decision && (
         <div className="bill-decision">
           {decision === "confirm"
-            ? "Confirmation bhej di gayi hai..."
-            : "Theek hai, order hold par rakha hai."}
+            ? "Confirmation sent..."
+            : "Okay, holding your order."}
         </div>
       )}
     </article>
@@ -288,6 +297,24 @@ export default function ResultCards({
           );
         }
 
+        if (step.tool === "search_dishes" && Array.isArray(step.data) && step.data.length > 0) {
+          const dishes = step.data.slice(0, 8);
+          return (
+            <div key={`sd-${idx}`} className="menu-section">
+              <div className="cards-grid">
+                {dishes.map((dish) => (
+                  <DishCard
+                    key={`${dish.restaurant_id || "r"}-${dish.id}`}
+                    dish={dish}
+                    showRestaurant
+                    onAddDish={onAddDish}
+                  />
+                ))}
+              </div>
+            </div>
+          );
+        }
+
         if (step.tool === "get_menu" && Array.isArray(step.data) && step.data.length > 0) {
           const safeDishes = step.data.filter((d) => !d.unsafe_reason).slice(0, 8);
           if (safeDishes.length === 0) return null;
@@ -318,11 +345,11 @@ export default function ResultCards({
                     disabled={streaming}
                     onClick={() =>
                       onSendMessage(
-                        `${restLabel}${restId ? ` (${restId})` : ""} ki aur dishes dikhao`
+                        `Show more dishes from ${restLabel}${restId ? ` (${restId})` : ""}`
                       )
                     }
                   >
-                    + aur dishes
+                    + More dishes
                   </button>
                 )}
                 <button
@@ -331,11 +358,11 @@ export default function ResultCards({
                   disabled={streaming}
                   onClick={() =>
                     onSendMessage(
-                      `${restLabel}${restId ? ` (${restId})` : ""} ka poora menu dikhao`
+                      `Show the full menu for ${restLabel}${restId ? ` (${restId})` : ""}`
                     )
                   }
                 >
-                  Poora menu dekho
+                  View full menu
                 </button>
               </div>
             </div>
@@ -351,11 +378,11 @@ export default function ResultCards({
               streaming={streaming}
               onConfirm={() => {
                 onPreviewDecision(msgId, idx, "confirm");
-                onSendMessage("Haan confirm hai, order kar do");
+                onSendMessage("Yes, confirmed. Please place the order.");
               }}
               onCancel={() => {
                 onPreviewDecision(msgId, idx, "cancel");
-                onSendMessage("Ruko, abhi order mat karo");
+                onSendMessage("Hold on, please do not place the order yet.");
               }}
             />
           );

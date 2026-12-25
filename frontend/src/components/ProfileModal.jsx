@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { updateMeApi } from "../api/client.js";
+import OrderHistoryList from "./OrderHistoryList.jsx";
 
 const CITIES = ["Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune"];
 const ALLERGEN_OPTIONS = [
@@ -12,7 +13,14 @@ const ALLERGEN_OPTIONS = [
   "tree_nut",
 ];
 
-export default function ProfileModal({ token, user, onSaved, onClose }) {
+export default function ProfileModal({
+  token,
+  user,
+  orders,
+  onReorder,
+  onSaved,
+  onClose,
+}) {
   const [name, setName] = useState(user.name || "");
   const [city, setCity] = useState(user.city || "Bengaluru");
   const [diet, setDiet] = useState(user.diet || "veg");
@@ -47,7 +55,7 @@ export default function ProfileModal({ token, user, onSaved, onClose }) {
       onSaved(updated);
       onClose();
     } catch (err) {
-      setError(err.message || "Profile save nahi ho paya.");
+      setError(err.message || "Could not save profile.");
     } finally {
       setSaving(false);
     }
@@ -63,7 +71,7 @@ export default function ProfileModal({ token, user, onSaved, onClose }) {
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
-          <h3>👤 Aapki Profile</h3>
+          <h3>👤 Your Profile</h3>
           <button type="button" className="icon-btn" onClick={onClose}>
             Close
           </button>
@@ -173,6 +181,18 @@ export default function ProfileModal({ token, user, onSaved, onClose }) {
             {saving ? "Saving..." : "Save Profile"}
           </button>
         </form>
+
+        {orders && orders.length > 0 && (
+          <div className="modal-history-section">
+            <OrderHistoryList
+              orders={orders}
+              onReorder={async (order) => {
+                await onReorder(order);
+                onClose();
+              }}
+            />
+          </div>
+        )}
       </div>
     </div>
   );

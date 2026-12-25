@@ -1579,3 +1579,576 @@ textarea {
   padding: 2px 8px;
   border-radius: 999px;
 }
+
+/* ---------- Phase 7.5: Collapsed Tool Trace & Dish Search Restaurant Badge ---------- */
+
+.tool-spinner {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 2px solid #f2cfa6;
+  border-top-color: var(--saffron);
+  animation: spin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tool-summary-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  background: var(--green-soft);
+  border: 1px solid #c6dccd;
+  border-radius: 999px;
+  padding: 4px 10px 4px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--green-dark);
+}
+
+.tool-summary-line {
+  line-height: 1.3;
+}
+
+.tool-details-toggle {
+  border: none;
+  background: rgba(255, 255, 255, 0.78);
+  color: var(--green-dark);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.tool-details-toggle:hover {
+  background: #ffffff;
+}
+
+.tool-details-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px 10px;
+}
+
+.tool-detail-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--green-dark);
+}
+
+.tool-detail-row.muted {
+  color: var(--ink-light);
+}
+
+.tool-detail-icon {
+  font-weight: 700;
+  width: 12px;
+  text-align: center;
+}
+
+.tool-detail-label {
+  font-weight: 600;
+}
+
+.tool-detail-summary {
+  color: var(--ink-muted);
+}
+
+.tool-detail-row.muted .tool-detail-summary {
+  color: var(--ink-light);
+  font-style: italic;
+}
+
+.dish-rest-badge {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--cream);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 5px 8px;
+}
+
+.dish-rest-name {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--green-dark);
+}
+
+.dish-rest-loc {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+/* ---------- Phase 7.6: Live Order Tracking & Order History ---------- */
+
+.tracking-card {
+  background: linear-gradient(160deg, var(--green-soft) 0%, #fffaf2 100%);
+  border: 1.5px solid #bdd6c5;
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tracking-card.cancelled {
+  background: linear-gradient(160deg, var(--tomato-soft) 0%, #fffaf2 100%);
+  border-color: #efc2ba;
+}
+
+.tracking-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.tracking-eyebrow {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--green-dark);
+  margin-bottom: 2px;
+}
+
+.tracking-card.cancelled .tracking-eyebrow {
+  color: var(--tomato);
+}
+
+.tracking-header h4 {
+  margin: 0;
+  font-family: "Fraunces", Georgia, serif;
+  font-size: 1.15rem;
+  color: var(--green-dark);
+}
+
+.tracking-rest {
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.tracking-eta {
+  font-size: 11.5px;
+  font-weight: 700;
+  background: #ffffff;
+  color: var(--green-dark);
+  border: 1px solid #c6dccd;
+  border-radius: 999px;
+  padding: 3px 9px;
+  white-space: nowrap;
+}
+
+.tracking-status-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tracking-status-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.stage-stepper {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 4px;
+  margin: 2px 0;
+}
+
+.stage-node {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  position: relative;
+}
+
+.stage-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 1.5px solid var(--border-strong);
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  opacity: 0.45;
+  transition: transform 0.2s ease, opacity 0.2s ease, border-color 0.2s ease;
+}
+
+.stage-node.done .stage-icon {
+  opacity: 1;
+  background: var(--green-soft);
+  border-color: var(--green);
+}
+
+.stage-node.current .stage-icon {
+  opacity: 1;
+  background: var(--saffron-soft);
+  border-color: var(--saffron);
+  box-shadow: 0 0 0 4px rgba(224, 122, 34, 0.2);
+  transform: scale(1.08);
+}
+
+.stage-label {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--ink-light);
+  text-align: center;
+  line-height: 1.15;
+}
+
+.stage-node.done .stage-label {
+  color: var(--green-dark);
+}
+
+.stage-node.current .stage-label {
+  color: #9e4f0e;
+  font-weight: 700;
+}
+
+.tracking-items {
+  border-top: 1px dashed var(--border-strong);
+  border-bottom: 1px dashed var(--border-strong);
+  padding: 7px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tracking-item-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.tracking-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--green-dark);
+}
+
+.tracking-eta-note {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.cancel-order-btn {
+  width: 100%;
+  border: 1px solid #edc1b9;
+  background: var(--tomato-soft);
+  color: #9e2f1e;
+  border-radius: 12px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.cancel-order-btn:hover {
+  background: #f8dcd6;
+}
+
+.cancel-confirm-box {
+  background: #ffffff;
+  border: 1px solid #edc1b9;
+  border-radius: 12px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #9e2f1e;
+}
+
+.cancel-confirm-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.cancel-confirm-yes {
+  border: none;
+  background: var(--tomato);
+  color: #fff;
+  border-radius: 9px;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.cancel-confirm-no {
+  border: 1px solid var(--border-strong);
+  background: var(--cream);
+  color: var(--ink);
+  border-radius: 9px;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.history-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 15px 16px;
+  box-shadow: var(--shadow-sm);
+}
+
+.history-title {
+  font-family: "Fraunces", Georgia, serif;
+  font-size: 1.05rem;
+  color: var(--green-dark);
+  margin: 0 0 10px;
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.history-item {
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  border-radius: 14px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.history-item-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.history-code {
+  font-size: 12.5px;
+  color: var(--green-dark);
+}
+
+.history-rest {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.order-status-badge.small {
+  font-size: 9.5px;
+  padding: 2px 7px;
+}
+
+.history-items {
+  font-size: 12px;
+  color: var(--ink);
+  line-height: 1.35;
+}
+
+.history-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.reorder-btn {
+  margin-top: 2px;
+  border: 1px solid #f0cfa4;
+  background: var(--saffron-soft);
+  color: #8f470c;
+  border-radius: 10px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.reorder-btn:hover:not(:disabled) {
+  background: #fae2c6;
+}
+
+.reorder-btn.added {
+  background: var(--green-soft);
+  border-color: #c6dccd;
+  color: var(--green-dark);
+}
+
+.reorder-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.modal-history-section {
+  margin-top: 16px;
+}
+
+.suggestion-chip.usual-chip {
+  background: var(--green-soft);
+  border-color: #c6dccd;
+  color: var(--green-dark);
+}
+
+/* ---------- Phase 7.7: Voice Ordering ---------- */
+
+.voice-chip {
+  background: #fdeceb;
+  border-color: #f0beb8;
+  color: #a62b22;
+}
+
+.voice-chip:hover:not(:disabled) {
+  background: #fbd9d6;
+}
+
+.speaker-toggle {
+  border-color: var(--border-strong);
+  white-space: nowrap;
+}
+
+.speaker-toggle.on {
+  background: var(--green-soft);
+  border-color: #bdd6c5;
+  color: var(--green-dark);
+}
+
+.mic-btn {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 1.15rem;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+}
+
+.mic-btn:hover:not(:disabled) {
+  background: var(--saffron-soft);
+  border-color: var(--saffron);
+  transform: scale(1.04);
+}
+
+.mic-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.mic-btn.listening {
+  background: var(--tomato);
+  border-color: var(--tomato);
+  color: #fff;
+  animation: micPulse 1.1s ease-in-out infinite;
+}
+
+@keyframes micPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(207, 74, 52, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 12px rgba(207, 74, 52, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(207, 74, 52, 0);
+  }
+}
+
+.avatar-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.avatar-wrap.speaking .avatar {
+  border-color: var(--saffron);
+  box-shadow: 0 0 0 3px rgba(224, 122, 34, 0.18);
+}
+
+.voice-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 11px;
+}
+
+.voice-eq i {
+  display: block;
+  width: 3px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--saffron);
+  animation: eqBar 0.7s ease-in-out infinite;
+}
+
+.voice-eq i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+
+.voice-eq i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+@keyframes eqBar {
+  0%,
+  100% {
+    height: 3px;
+  }
+  50% {
+    height: 11px;
+  }
+}
+
+@media (max-width: 900px) {
+  .mic-btn {
+    width: 48px;
+    height: 48px;
+    font-size: 1.2rem;
+  }
+
+  .composer {
+    gap: 8px;
+    padding: 10px 12px 14px;
+  }
+
+  .send-btn {
+    padding: 0 14px;
+  }
+}

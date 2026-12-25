@@ -185,13 +185,14 @@ export function useChat({ token, onTurnComplete, onAuthError }) {
                     ? {
                         ...m,
                         content: event.reply ?? m.content,
+                        spoken: event.spoken || "",
                         streaming: false,
                       }
                     : m
                 )
               );
             } else if (event.type === "error") {
-              setError(event.message || "Genie thodi der mein retry karne ko keh raha hai.");
+              setError(event.message || "Something went wrong. Please try again.");
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === assistantId ? { ...m, streaming: false } : m
@@ -247,6 +248,20 @@ export function useChat({ token, onTurnComplete, onAuthError }) {
     );
   }, []);
 
+  const pushGenieNotice = useCallback((content) => {
+    if (!content) return;
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `n-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        role: "assistant",
+        content,
+        toolSteps: [],
+        streaming: false,
+      },
+    ]);
+  }, []);
+
   return {
     sessionId,
     messages,
@@ -257,5 +272,6 @@ export function useChat({ token, onTurnComplete, onAuthError }) {
     retryLast,
     resetChat,
     markPreviewDecision,
+    pushGenieNotice,
   };
 }

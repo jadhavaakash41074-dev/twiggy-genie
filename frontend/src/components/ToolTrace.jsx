@@ -1,81 +1,168 @@
-import React from "react";
+import React, { useState } from "react";
 
 const TOOL_LABELS = {
   search_restaurants: {
-    running: "🔍 Restaurants dhundh raha hai...",
-    done: "🔍 Restaurants mil gaye",
+    running: "🔍 Searching restaurants...",
+    done: "🔍 Searched restaurants",
+    detail: "Searched restaurants",
+  },
+  search_dishes: {
+    running: "🍲 Searching dishes...",
+    done: "🍲 Searched dishes",
+    detail: "Searched dishes",
   },
   get_menu: {
-    running: "📋 Menu dekh raha hai...",
-    done: "📋 Menu dekh liya",
+    running: "📋 Checking the menu...",
+    done: "📋 Checked the menu",
+    detail: "Checked the menu",
   },
   add_to_cart: {
-    running: "🛒 Cart mein add kar raha hai...",
-    done: "🛒 Cart update ho gaya",
+    running: "🛒 Adding to cart...",
+    done: "🛒 Updated cart",
+    detail: "Updated cart",
   },
   view_cart: {
-    running: "🧺 Cart check kar raha hai...",
-    done: "🧺 Cart check kiya",
+    running: "🧺 Checking your cart...",
+    done: "🧺 Checked your cart",
+    detail: "Checked your cart",
   },
   preview_order: {
-    running: "🧾 Bill preview bana raha hai...",
-    done: "🧾 Bill preview ready",
+    running: "🧾 Preparing bill preview...",
+    done: "🧾 Prepared bill preview",
+    detail: "Prepared bill preview",
   },
   place_order: {
-    running: "🎉 Order place kar raha hai...",
-    done: "🎉 Order place ho gaya",
+    running: "🎉 Placing your order...",
+    done: "🎉 Placed your order",
+    detail: "Placed your order",
   },
   track_order: {
-    running: "🛵 Order track kar raha hai...",
-    done: "🛵 Order status mila",
+    running: "🛵 Tracking your order...",
+    done: "🛵 Tracked your order",
+    detail: "Tracked your order",
   },
   cancel_order: {
-    running: "✖️ Order cancel kar raha hai...",
-    done: "✖️ Order cancel ho gaya",
+    running: "✖️ Cancelling your order...",
+    done: "✖️ Cancelled your order",
+    detail: "Cancelled your order",
   },
   save_contact_details: {
-    running: "📍 Address & mobile save kar raha hai...",
-    done: "📍 Delivery details save ho gayi",
+    running: "📍 Saving delivery details...",
+    done: "📍 Saved delivery details",
+    detail: "Saved delivery details",
   },
   set_cart_quantity: {
-    running: "✏️ Cart quantity update kar raha hai...",
-    done: "✏️ Cart quantity update ho gayi",
+    running: "✏️ Updating item quantity...",
+    done: "✏️ Updated item quantity",
+    detail: "Updated item quantity",
   },
   clear_cart: {
-    running: "🧹 Cart khaali kar raha hai...",
-    done: "🧹 Cart khaali ho gaya",
+    running: "🧹 Clearing cart...",
+    done: "🧹 Cleared cart",
+    detail: "Cleared cart",
   },
   save_budget: {
-    running: "💰 Budget save kar raha hai...",
-    done: "💰 Budget save ho gaya",
+    running: "💰 Saving budget...",
+    done: "💰 Saved budget",
+    detail: "Saved budget",
   },
 };
 
+function isEmptyOrFailed(step) {
+  if (step.status !== "done") return false;
+  const summary = String(step.summary || "").trim();
+  if (!summary) return false;
+  if (/^ERROR:/i.test(summary)) return true;
+  if (/^Returned\s+0\b/i.test(summary)) return true;
+  return false;
+}
+
+function getToolMeta(tool) {
+  return (
+    TOOL_LABELS[tool] || {
+      running: "⚙️ Working...",
+      done: "⚙️ Completed step",
+      detail: "Completed step",
+    }
+  );
+}
+
 export default function ToolTrace({ steps }) {
+  const [expanded, setExpanded] = useState(false);
+
   if (!steps || steps.length === 0) return null;
+
+  const runningSteps = steps.filter((s) => s.status !== "done");
+  const activeStep = runningSteps.length > 0 ? runningSteps[runningSteps.length - 1] : null;
+  const completedSteps = steps.filter((s) => s.status === "done");
+
+  const successfulSummaryParts = [];
+  const seenLabels = new Set();
+  for (const step of completedSteps) {
+    if (isEmptyOrFailed(step)) continue;
+    const label = getToolMeta(step.tool).done;
+    if (!seenLabels.has(label)) {
+      seenLabels.add(label);
+      successfulSummaryParts.push(label);
+    }
+  }
+
+  const hasFailedOrEmpty = completedSteps.some(isEmptyOrFailed);
+  const summaryText =
+    successfulSummaryParts.length > 0
+      ? successfulSummaryParts.join(" · ")
+      : completedSteps.length > 0 && hasFailedOrEmpty
+        ? "🔎 Checked, no direct match found"
+        : "";
 
   return (
     <div className="tool-trace" aria-label="Tool activity">
-      {steps.map((step, idx) => {
-        const meta = TOOL_LABELS[step.tool] || {
-          running: `⚙️ ${step.tool} chal raha hai...`,
-          done: `⚙️ ${step.tool} done`,
-        };
-        const isDone = step.status === "done";
-        const isError = isDone && String(step.summary || "").startsWith("ERROR:");
-        const cls = isError ? "error" : isDone ? "done" : "running";
-        return (
-          <div key={`${step.tool}-${idx}`} className={`tool-step ${cls}`}>
-            {!isDone && <span className="tool-dot" />}
-            {isDone && <span>{isError ? "⚠️" : "✓"}</span>}
-            <span>{isDone ? meta.done : meta.running}</span>
-            <span className="tool-raw">{step.tool}</span>
-            {isDone && step.summary && (
-              <span className="tool-summary">— {step.summary}</span>
-            )}
-          </div>
-        );
-      })}
+      {activeStep && (
+        <div className="tool-step running">
+          <span className="tool-spinner" aria-hidden="true" />
+          <span>{getToolMeta(activeStep.tool).running}</span>
+        </div>
+      )}
+
+      {completedSteps.length > 0 && (
+        <div className="tool-summary-bar">
+          <span className="tool-summary-line">{summaryText}</span>
+          <button
+            type="button"
+            className="tool-details-toggle"
+            onClick={() => setExpanded((prev) => !prev)}
+            aria-expanded={expanded}
+          >
+            {expanded ? "Hide ▴" : "Details ▾"}
+          </button>
+        </div>
+      )}
+
+      {expanded && completedSteps.length > 0 && (
+        <div className="tool-details-list">
+          {completedSteps.map((step, idx) => {
+            const meta = getToolMeta(step.tool);
+            const muted = isEmptyOrFailed(step);
+            return (
+              <div
+                key={`${step.tool}-${idx}`}
+                className={`tool-detail-row ${muted ? "muted" : "done"}`}
+              >
+                <span className="tool-detail-icon">{muted ? "○" : "✓"}</span>
+                <span className="tool-detail-label">{meta.detail}</span>
+                <span className="tool-raw">{step.tool}</span>
+                <span className="tool-detail-summary">
+                  {muted
+                    ? `— tried, nothing found${step.summary ? ` (${step.summary})` : ""}`
+                    : step.summary
+                      ? `— ${step.summary}`
+                      : ""}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

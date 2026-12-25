@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   addToCartApi,
+  cancelOrderApi,
   clearCartApi,
   fetchCart,
   fetchMe,
+  fetchOrderByRef,
   fetchOrders,
   setCartQuantityApi,
 } from "./api/client.js";
@@ -12,45 +14,102 @@ import CartPanel from "./components/CartPanel.jsx";
 import ChatWindow from "./components/ChatWindow.jsx";
 import ProfileModal from "./components/ProfileModal.jsx";
 import { useChat } from "./hooks/useChat.js";
+import { useVoice } from "./hooks/useVoice.js";
+import { transliterateToRoman } from "./utils/transliterate.js";
 
 const TOKEN_KEY = "twiggy_token";
+const ANNOUNCED_KEY = "twiggy_announced_stages";
+const TERMINAL_STATUSES = new Set(["DELIVERED", "CANCELLED"]);
+const POLL_INTERVAL_MS = 5000;
+
+const STAGE_CHAT_MESSAGES = {
+  ACCEPTED: (code) => `✅ Your order has been accepted! (${code})`,
+  PREPARING: (code) => `🍳 Your food is being prepared! (${code})`,
+  OUT_FOR_DELIVERY: (code) => `🛵 Your order is on its way! (${code})`,
+  DELIVERED: (code) => `🎉 Delivered. Enjoy your meal! (${code})`,
+  CANCELLED: (code) => `✖️ Your order has been cancelled. (${code})`,
+};
+
+function loadAnnouncedMap() {
+  try {
+    const raw = localStorage.getItem(ANNOUNCED_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveAnnouncedMap(map) {
+  try {
+    localStorage.setItem(ANNOUNCED_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function friendlyReorderError(message) {
+  const raw = String(message || "Could not reorder.");
+  const lower = raw.toLowerCase();
+  if (lower.includes("closed")) {
+    return "This restaurant is currently closed. Please try again later.";
+  }
+  if (lower.includes("allergen")) {
+    return `This dish is no longer safe for you — ${raw}`;
+  }
+  if (lower.includes("diet")) {
+    return `This dish does not match your diet — ${raw}`;
+  }
+  if (lower.includes("another restaurant")) {
+    return "Your cart has items from another restaurant. Please clear your cart first.";
+  }
+  return `Could not reorder: ${raw}`;
+}
 
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) || "");
   const [user, setUser] = useState(null);
   const [cart, setCart] = useState({ items: [], total: 0, restaurant_id: null });
+  const [orders, setOrders] = useState([]);
   const [checkingAuth, setCheckingAuth] = useState(Boolean(localStorage.getItem(TOKEN_KEY)));
   const [clearingCart, setClearingCart] = useState(false);
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
-  const [orderCount, setOrderCount] = useState(0);
+  const [interimText, setInterimText] = useState("");
 
-  const refreshCart = useCallback(async (activeToken = token) => {
-    if (!activeToken) return;
-    try {
-      const [cartData, meData, ordersData] = await Promise.all([
-        fetchCart(activeToken),
-        fetchMe(activeToken),
-        fetchOrders(activeToken),
-      ]);
-      setCart(cartData);
-      setUser(meData);
-      setOrderCount(Array.isArray(ordersData) ? ordersData.length : 0);
-    } catch {
-      // Non-fatal; refreshes again on next turn.
-    }
-  }, [token]);
+  const announcedRef = useRef(loadAnnouncedMap());
+  const seenOrdersRef = useRef(false);
+  const sendMessageRef = useRef(null);
+  const wasStreamingRef = useRef(false);
+
+  const voice = useVoice({
+    onFinalTranscript: (heard) => {
+      setInterimText("");
+      const roman = transliterateToRoman(heard || "").trim();
+      if (roman && sendMessageRef.current) {
+        sendMessageRef.current(roman);
+      }
+    },
+    onInterimTranscript: (text) => setInterimText(transliterateToRoman(text || "")),
+  });
 
   const handleLogout = useCallback(() => {
+    voice.stopListening();
+    voice.stopSpeaking();
     localStorage.removeItem(TOKEN_KEY);
     localStorage.removeItem("twiggy_session_id");
     localStorage.removeItem("twiggy_messages");
     localStorage.removeItem("twiggy_latest_order");
+    localStorage.removeItem(ANNOUNCED_KEY);
+    announcedRef.current = {};
+    seenOrdersRef.current = false;
     setToken("");
     setUser(null);
     setCart({ items: [], total: 0, restaurant_id: null });
+    setOrders([]);
     setMobileCartOpen(false);
-  }, []);
+  }, [voice.stopListening, voice.stopSpeaking]);
+
+  const refreshAllRef = useRef(null);
 
   const {
     messages,
@@ -61,11 +120,85 @@ export default function App() {
     retryLast,
     resetChat,
     markPreviewDecision,
+    pushGenieNotice,
   } = useChat({
     token,
-    onTurnComplete: () => refreshCart(token),
+    onTurnComplete: () => refreshAllRef.current && refreshAllRef.current(token),
     onAuthError: handleLogout,
   });
+
+  sendMessageRef.current = sendMessage;
+
+  // Speak Genie's short spoken summary only after a live streaming turn finishes.
+  useEffect(() => {
+    const justFinished = wasStreamingRef.current && !streaming;
+    wasStreamingRef.current = streaming;
+    if (!justFinished || !voice.voiceEnabled) return;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].role === "assistant") {
+        const spokenText =
+          messages[i].spoken || String(messages[i].content || "").slice(0, 200);
+        if (spokenText) {
+          voice.speak(spokenText);
+        }
+        break;
+      }
+    }
+  }, [streaming, messages, voice.voiceEnabled, voice.speak]);
+
+  const voiceSpeakRef = useRef(voice.speak);
+  voiceSpeakRef.current = voice.speak;
+
+  const recordOrderStage = useCallback(
+    (order, { announceIfNew = true } = {}) => {
+      if (!order) return;
+      const code = order.order_code || String(order.id);
+      const status = order.status;
+      if (!code || !status) return;
+
+      const prevStatus = announcedRef.current[code];
+      if (prevStatus === status) return;
+
+      announcedRef.current[code] = status;
+      saveAnnouncedMap(announcedRef.current);
+
+      if (announceIfNew && prevStatus && STAGE_CHAT_MESSAGES[status]) {
+        const notice = STAGE_CHAT_MESSAGES[status](code);
+        pushGenieNotice(notice);
+        if (voiceSpeakRef.current) {
+          voiceSpeakRef.current(notice);
+        }
+      }
+    },
+    [pushGenieNotice]
+  );
+
+  const refreshCart = useCallback(
+    async (activeToken = token) => {
+      if (!activeToken) return;
+      try {
+        const [cartData, meData, ordersData] = await Promise.all([
+          fetchCart(activeToken),
+          fetchMe(activeToken),
+          fetchOrders(activeToken),
+        ]);
+        setCart(cartData);
+        setUser(meData);
+        const list = Array.isArray(ordersData) ? ordersData : [];
+        const allowAnnounce = seenOrdersRef.current;
+        for (const ord of list) {
+          recordOrderStage(ord, { announceIfNew: allowAnnounce });
+        }
+        seenOrdersRef.current = true;
+        setOrders(list);
+      } catch {
+        // Non-fatal; refreshes again on next turn or poll.
+      }
+    },
+    [token, recordOrderStage]
+  );
+
+  refreshAllRef.current = refreshCart;
 
   useEffect(() => {
     if (!token) {
@@ -77,9 +210,14 @@ export default function App() {
     Promise.all([fetchMe(token), fetchCart(token), fetchOrders(token)])
       .then(([meData, cartData, ordersData]) => {
         if (cancelled) return;
+        const list = Array.isArray(ordersData) ? ordersData : [];
+        for (const ord of list) {
+          recordOrderStage(ord, { announceIfNew: false });
+        }
+        seenOrdersRef.current = true;
         setUser(meData);
         setCart(cartData);
-        setOrderCount(Array.isArray(ordersData) ? ordersData.length : 0);
+        setOrders(list);
       })
       .catch(() => {
         if (!cancelled) {
@@ -92,7 +230,65 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [token, handleLogout]);
+  }, [token, handleLogout, recordOrderStage]);
+
+  const activeOrder = useMemo(() => {
+    const live = orders.find((o) => !TERMINAL_STATUSES.has(o.status));
+    if (live) return live;
+    if (
+      latestOrder &&
+      latestOrder.order_code &&
+      !TERMINAL_STATUSES.has(latestOrder.status)
+    ) {
+      const matched = orders.find((o) => o.order_code === latestOrder.order_code);
+      if (matched) return TERMINAL_STATUSES.has(matched.status) ? null : matched;
+    }
+    return null;
+  }, [orders, latestOrder]);
+
+  const pastOrders = useMemo(() => {
+    const activeCode = activeOrder?.order_code;
+    return orders.filter((o) => o.order_code !== activeCode);
+  }, [orders, activeOrder]);
+
+  const hasDeliveredOrder = useMemo(
+    () => orders.some((o) => o.status === "DELIVERED"),
+    [orders]
+  );
+
+  // Poll active order every 5s until terminal state (DELIVERED / CANCELLED).
+  const activeOrderCode = activeOrder?.order_code || "";
+  const activeOrderStatus = activeOrder?.status || "";
+  useEffect(() => {
+    if (!token || !activeOrderCode || TERMINAL_STATUSES.has(activeOrderStatus)) {
+      return undefined;
+    }
+
+    let cancelled = false;
+    const timer = setInterval(async () => {
+      try {
+        const updated = await fetchOrderByRef(token, activeOrderCode);
+        if (cancelled || !updated) return;
+        recordOrderStage(updated, { announceIfNew: true });
+        setOrders((prev) => {
+          const exists = prev.some((o) => o.order_code === updated.order_code);
+          if (!exists) return [updated, ...prev];
+          return prev.map((o) =>
+            o.order_code === updated.order_code ? updated : o
+          );
+        });
+      } catch (err) {
+        if (err?.status === 401) {
+          handleLogout();
+        }
+      }
+    }, POLL_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [token, activeOrderCode, activeOrderStatus, recordOrderStage, handleLogout]);
 
   async function handleAuthenticated(newToken, { resetSession } = {}) {
     if (resetSession) {
@@ -139,10 +335,50 @@ export default function App() {
     }
   }
 
+  async function handleCancelOrder(orderCode) {
+    if (!token) return;
+    try {
+      const updated = await cancelOrderApi(token, orderCode);
+      recordOrderStage(updated, { announceIfNew: true });
+      setOrders((prev) =>
+        prev.map((o) => (o.order_code === updated.order_code ? updated : o))
+      );
+    } catch (err) {
+      if (err.status === 401) {
+        handleLogout();
+      }
+      throw err;
+    }
+  }
+
+  async function handleReorder(order) {
+    if (!token) throw new Error("Please login again.");
+    const items = order?.items || [];
+    if (items.length === 0) {
+      throw new Error("No items found in this order.");
+    }
+    let lastCart = null;
+    for (const item of items) {
+      try {
+        lastCart = await addToCartApi(token, item.dish_id, item.quantity || 1);
+      } catch (err) {
+        if (err.status === 401) {
+          handleLogout();
+        }
+        throw new Error(friendlyReorderError(err.message));
+      }
+    }
+    if (lastCart) {
+      setCart(lastCart);
+    } else {
+      await refreshCart(token);
+    }
+  }
+
   if (checkingAuth) {
     return (
       <div className="auth-shell">
-        <div className="food-pill">🪔 Twiggy Genie taiyaar ho raha hai...</div>
+        <div className="food-pill">🪔 Getting Twiggy Genie ready...</div>
       </div>
     );
   }
@@ -187,12 +423,25 @@ export default function App() {
               className="profile-chip budget clickable-chip"
               onClick={() => setProfileOpen(true)}
             >
-              💰 Budget set karo
+              💰 Set budget
             </button>
           )}
         </div>
 
         <div className="header-actions">
+          <button
+            type="button"
+            className={`icon-btn speaker-toggle ${voice.voiceEnabled ? "on" : ""}`}
+            onClick={voice.toggleVoiceEnabled}
+            aria-pressed={voice.voiceEnabled}
+            title={
+              voice.synthesisSupported
+                ? `${voice.activeVoiceLabel} — toggle spoken replies`
+                : "Voice output is not available in this browser"
+            }
+          >
+            {voice.voiceEnabled ? "🔊 Voice on" : "🔇 Voice off"}
+          </button>
           <button
             type="button"
             className="icon-btn mobile-cart-toggle"
@@ -203,7 +452,15 @@ export default function App() {
               <span className="cart-badge">{cartItemCount}</span>
             )}
           </button>
-          <button type="button" className="icon-btn" onClick={resetChat}>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => {
+              voice.stopSpeaking();
+              voice.stopListening();
+              resetChat();
+            }}
+          >
             New chat
           </button>
           <button type="button" className="icon-btn" onClick={handleLogout}>
@@ -216,20 +473,25 @@ export default function App() {
         <ChatWindow
           user={user}
           messages={messages}
+          hasDeliveredOrder={hasDeliveredOrder}
           streaming={streaming}
           error={error}
           onSend={sendMessage}
           onRetry={retryLast}
           onAddDish={handleAddDish}
           onPreviewDecision={markPreviewDecision}
+          voice={{ ...voice, interimText }}
         />
         <CartPanel
           cart={cart}
           userBudget={user.budget}
-          latestOrder={latestOrder}
-          orderCount={orderCount}
+          activeOrder={activeOrder}
+          pastOrders={pastOrders}
+          orderCount={orders.length}
           onSetQuantity={handleSetQuantity}
           onClearCart={handleClearCart}
+          onCancelOrder={handleCancelOrder}
+          onReorder={handleReorder}
           clearing={clearingCart}
           mobileOpen={mobileCartOpen}
           onCloseMobile={() => setMobileCartOpen(false)}
@@ -240,6 +502,8 @@ export default function App() {
         <ProfileModal
           token={token}
           user={user}
+          orders={orders}
+          onReorder={handleReorder}
           onSaved={(updatedUser) => {
             setUser(updatedUser);
             refreshCart(token);

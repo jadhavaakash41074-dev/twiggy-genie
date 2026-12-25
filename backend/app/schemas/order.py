@@ -45,9 +45,12 @@ class OrderOut(BaseModel):
     order_code: str
     restaurant_id: str
     restaurant_name: str
+    restaurant_city: str | None = None
     status: str
+    status_label: str = ""
     total: int
     eta_minutes: int
+    minutes_remaining: int = 0
     delivery_address: str | None = None
     delivery_mobile: str | None = None
     placed_at: datetime

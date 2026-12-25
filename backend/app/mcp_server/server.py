@@ -279,7 +279,8 @@ async def place_order(confirmation_id: str) -> OrderOut:
     description=(
         "Track an order owned by the authenticated user by order_code (e.g. TG-ABC123) or numeric order_id. "
         "Updates and returns the live simulated status (PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED, or CANCELLED), "
-        "order_code, total (integer rupees), eta_minutes (minutes), delivery snapshot, and ordered items. "
+        "order_code, Hinglish status_label, eta_minutes (minutes), minutes_remaining, restaurant_name, restaurant_city, total (integer rupees), "
+        "placed_at, delivery snapshot, and ordered items. "
         "Always refer to the order by order_code in replies. Requires Authorization Bearer JWT."
     )
 )
@@ -295,7 +296,7 @@ async def track_order(order_id: int | str) -> OrderOut:
 @mcp.tool(
     description=(
         "Cancel an order owned by the authenticated user by order_code (e.g. TG-ABC123) or numeric order_id. "
-        "Allowed only when the current status is PLACED or ACCEPTED; fails with an error for later statuses or already cancelled orders. "
+        "Allowed only when the current status is PLACED or ACCEPTED; fails with a clear error once PREPARING or later. "
         "Returns the updated OrderOut with status CANCELLED and order_code. Requires Authorization Bearer JWT."
     )
 )
