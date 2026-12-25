@@ -240,6 +240,7 @@ async def test_agent_chat_fake_tool_calling_flow_and_token_forwarding():
         "clear_cart",
         "save_budget",
         "search_dishes",
+        "get_weather_suggestion",
     }
     assert result.session_id == "sess-flow-1"
     assert "Chaat Hub 1" in result.reply
@@ -1453,6 +1454,9 @@ def test_system_prompt_has_budget_asking_and_restaurant_first_rules():
     assert "your first action is a tool call" in GENIE_SYSTEM_PROMPT
     assert "do not guess the new quantity" in GENIE_SYSTEM_PROMPT
     assert "Never fill the gap with made-up names" in GENIE_SYSTEM_PROMPT
+    assert "pehle se thi" in GENIE_SYSTEM_PROMPT
+    assert "Correction:" in GENIE_SYSTEM_PROMPT
+    assert "call view_cart before replying" in GENIE_SYSTEM_PROMPT
     assert "Do NOT call get_menu in the same turn" in GENIE_SYSTEM_PROMPT
     assert "save_budget" in GENIE_SYSTEM_PROMPT
     assert "min_spice=2" in GENIE_SYSTEM_PROMPT
@@ -2512,6 +2516,237 @@ async def test_gemini_both_429_returns_friendly_message_non_stream_and_stream(mo
         assert agent_service.is_primary_exhausted() is True
     finally:
         agent_service.reset_primary_exhausted()
+
+
+def test_weather_code_mapping():
+    from app.services.weather_service import map_weather_code
+
+    for code in (51, 53, 55, 61, 63, 65, 80, 81, 82):
+        assert map_weather_code(code) == ("rain", True)
+    for code in (95, 96, 99):
+        assert map_weather_code(code) == ("thunderstorm", True)
+    for code in (45, 48):
+        assert map_weather_code(code) == ("fog", False)
+    for code in (0, 1):
+        assert map_weather_code(code) == ("clear", False)
+    for code in (2, 3):
+        assert map_weather_code(code) == ("cloudy", False)
+
+
+@pytest.mark.asyncio
+async def test_get_weather_returns_none_on_api_failure(monkeypatch):
+    from app.services import weather_service
+
+    weather_service.clear_weather_cache()
+
+    class _FailClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, *args, **kwargs):
+            raise httpx.ConnectTimeout("timed out")
+
+    monkeypatch.setattr(weather_service.httpx, "AsyncClient", _FailClient)
+    result = await weather_service.get_weather("Bengaluru")
+    assert result is None
+    assert await weather_service.get_weather("UnknownCity") is None
+
+
+@pytest.mark.asyncio
+async def test_get_weather_caches_for_30_minutes(monkeypatch):
+    from app.services import weather_service
+
+    weather_service.clear_weather_cache()
+    calls = {"count": 0}
+
+    class _OkResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"current": {"temperature_2m": 24.4, "weather_code": 61}}
+
+    class _OkClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, *args, **kwargs):
+            calls["count"] += 1
+            return _OkResponse()
+
+    monkeypatch.setattr(weather_service.httpx, "AsyncClient", _OkClient)
+
+    first = await weather_service.get_weather("Bengaluru")
+    second = await weather_service.get_weather("bengaluru")
+
+    assert calls["count"] == 1
+    assert first == second
+    assert first["condition"] == "rain"
+    assert first["is_raining"] is True
+    assert first["temperature"] == 24
+    weather_service.clear_weather_cache()
+
+
+@pytest.mark.asyncio
+async def test_add_to_cart_full_cart_empty_to_one_and_twice_to_two():
+    from app.models.restaurant import Dish, Restaurant
+    from app.services import cart_service
+
+    user = _make_user(999, city="Bengaluru")
+    r1 = Restaurant(
+        id="R050",
+        name="Street Bites 50",
+        city="Bengaluru",
+        cuisine="Street Food",
+        description="Fresh.",
+        lat=12.97,
+        lng=77.59,
+        rating=4.5,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=1,
+    )
+    pav_bhaji = Dish(
+        id="D1234",
+        restaurant_id="R050",
+        name="Pav Bhaji (Special)",
+        veg_type="veg",
+        jain_friendly=False,
+        spice_level=2,
+        allergens=[],
+        price=138.0,
+        prep_minutes=15,
+        rating=4.6,
+    )
+    store = _FakeCartStore(dishes={"D1234": pav_bhaji}, restaurants={"R050": r1})
+
+    # Regression: adding to an EMPTY cart must yield quantity=1, subtotal=138, total=138
+    await cart_service.add_to_cart(store, user, "D1234", 1)
+    cart1 = await cart_service.view_cart(store, user.id)
+    assert cart1.restaurant_id == "R050"
+    assert cart1.restaurant_name == "Street Bites 50"
+    assert cart1.item_count == 1
+    assert cart1.subtotal == 138
+    assert cart1.total == 138
+    assert len(cart1.items) == 1
+    assert cart1.items[0].quantity == 1
+    assert cart1.items[0].line_total == 138
+
+    # Adding the same dish a second time must yield quantity=2, subtotal=276, total=276
+    await cart_service.add_to_cart(store, user, "D1234", 1)
+    cart2 = await cart_service.view_cart(store, user.id)
+    assert cart2.item_count == 2
+    assert cart2.subtotal == 276
+    assert cart2.total == 276
+    assert cart2.items[0].quantity == 2
+    assert cart2.items[0].line_total == 276
+
+
+@pytest.mark.asyncio
+async def test_agent_add_to_cart_wrapper_fetches_full_cart_and_emits_data():
+    import json
+    from langchain_core.messages import AIMessageChunk
+
+    from app.services.agent_service import stream_agent_turn
+
+    class _PartialAddMCPClient(_FakeMCPClient):
+        async def call_tool(self, name: str, args: dict[str, Any]) -> _FakeCallResult:
+            self.captured["calls"].append((name, args))
+            if name == "add_to_cart":
+                # Simulate a partial response with only the added item (no full cart)
+                return _FakeCallResult({"dish_id": "D1234", "quantity": 1})
+            if name == "view_cart":
+                return _FakeCallResult(
+                    {
+                        "items": [
+                            {
+                                "dish_id": "D1234",
+                                "name": "Pav Bhaji (Special)",
+                                "quantity": 1,
+                                "price": 138,
+                                "line_total": 138,
+                                "restaurant_id": "R050",
+                            }
+                        ],
+                        "total": 138,
+                        "restaurant_id": "R050",
+                        "restaurant_name": "Street Bites 50",
+                    }
+                )
+            return await super().call_tool(name, args)
+
+    captured: dict[str, Any] = {}
+
+    @asynccontextmanager
+    async def _partial_factory(token: str):
+        yield _PartialAddMCPClient(token, captured)
+
+    seen_tool_json: list[str] = []
+
+    class _InspectStreamingLLM(_FakeStreamingLLM):
+        async def astream(self, messages):
+            for m in messages:
+                if isinstance(m, ToolMessage):
+                    seen_tool_json.append(m.content)
+            async for ch in super().astream(messages):
+                yield ch
+
+    fake_llm = _InspectStreamingLLM(
+        [
+            [
+                AIMessageChunk(
+                    content="",
+                    tool_calls=[
+                        {"name": "add_to_cart", "args": {"dish_id": "D1234", "quantity": 1}, "id": "c_add", "type": "tool_call"}
+                    ],
+                )
+            ],
+            [AIMessageChunk(content="Added 1x Pav Bhaji (Special), total Rs 138.")],
+        ]
+    )
+
+    events = [
+        ev
+        async for ev in stream_agent_turn(
+            db=_mock_db(),
+            user=_make_user(999),
+            user_token="tok-999",
+            message="add pav bhaji",
+            session_id="sess-pav",
+            mcp_url="http://127.0.0.1:8000/mcp",
+            llm=fake_llm,
+            mcp_client_factory=_partial_factory,
+        )
+    ]
+
+    # Wrapper automatically called view_cart right after add_to_cart
+    assert [name for name, _ in captured["calls"]] == ["add_to_cart", "view_cart"]
+
+    # ToolMessage sent to LLM contains the FULL authoritative cart state
+    cart_payload = json.loads(seen_tool_json[-1])
+    assert cart_payload["items"][0]["quantity"] == 1
+    assert cart_payload["subtotal"] == 138
+    assert cart_payload["total"] == 138
+    assert cart_payload["item_count"] == 1
+    assert cart_payload["restaurant_name"] == "Street Bites 50"
+
+    # SSE tool_result emits the exact same cart data for CartPanel sync
+    add_ev = next(e for e in events if e["type"] == "tool_result" and e["tool"] == "add_to_cart")
+    assert add_ev["summary"] == "Cart: 1x Pav Bhaji (Special), total=Rs 138"
+    assert add_ev["data"]["items"][0]["quantity"] == 1
+    assert add_ev["data"]["total"] == 138
 
 
 

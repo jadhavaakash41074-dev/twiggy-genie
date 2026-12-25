@@ -1,7 +1,16 @@
 import React, { useEffect, useRef, useState } from "react";
+import { fetchWeather } from "../api/client.js";
 import { transliterateToRoman } from "../utils/transliterate.js";
 import ResultCards from "./ResultCards.jsx";
 import ToolTrace from "./ToolTrace.jsx";
+
+const WEATHER_ICONS = {
+  rain: "🌧️",
+  thunderstorm: "⛈️",
+  fog: "🌫️",
+  cloudy: "☁️",
+  clear: "☀️",
+};
 
 const SUGGESTIONS = [
   "Something spicy",
@@ -123,10 +132,26 @@ export default function ChatWindow({
   onRetry,
   onAddDish,
   onPreviewDecision,
+  onStartGroup,
   voice,
 }) {
   const [input, setInput] = useState("");
+  const [weather, setWeather] = useState(null);
   const scrollRef = useRef(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!user?.city) {
+      setWeather(null);
+      return undefined;
+    }
+    fetchWeather(user.city).then((data) => {
+      if (!cancelled) setWeather(data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.city]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -187,21 +212,43 @@ export default function ChatWindow({
     <section className="chat-panel">
       <div className="chat-scroll" ref={scrollRef}>
         {messages.length === 0 && (
-          <div className="msg-row assistant">
-            <div className="avatar" aria-hidden="true">
-              🪔
+          <>
+            <div className="msg-row assistant">
+              <div className="avatar" aria-hidden="true">
+                🪔
+              </div>
+              <div className="bubble greeting-bubble">
+                <p className="md-p">
+                  <strong>Hi {user?.name || "there"}! 👋</strong>
+                </p>
+                <p className="md-p">
+                  What are you craving today? I have{" "}
+                  <strong>{user?.diet || "tasty"}</strong> options ready in{" "}
+                  <strong>{user?.city || "your city"}</strong>.
+                </p>
+              </div>
             </div>
-            <div className="bubble greeting-bubble">
-              <p className="md-p">
-                <strong>Hi {user?.name || "there"}! 👋</strong>
-              </p>
-              <p className="md-p">
-                What are you craving today? I have{" "}
-                <strong>{user?.diet || "tasty"}</strong> options ready in{" "}
-                <strong>{user?.city || "your city"}</strong>.
-              </p>
-            </div>
-          </div>
+            {weather && (
+              <div className="weather-strip">
+                <span className="weather-chip">
+                  {WEATHER_ICONS[weather.condition] || "🌤️"} {weather.city}{" "}
+                  {weather.temperature}°C, {weather.condition}
+                </span>
+                <button
+                  type="button"
+                  className="suggestion-chip weather-suggest-btn"
+                  disabled={streaming}
+                  onClick={() =>
+                    submitMessage(
+                      `Suggest food based on the current weather in ${weather.city}`
+                    )
+                  }
+                >
+                  Suggest for this weather
+                </button>
+              </div>
+            )}
+          </>
         )}
 
         {messages.map((msg) => {
@@ -236,6 +283,7 @@ export default function ChatWindow({
                     onSendMessage={onSend}
                     onAddDish={onAddDish}
                     onPreviewDecision={onPreviewDecision}
+                    onStartGroup={onStartGroup}
                   />
                 </>
               )}

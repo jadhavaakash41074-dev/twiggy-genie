@@ -37,7 +37,7 @@ function loadJson(key, fallback) {
   }
 }
 
-export function useChat({ token, onTurnComplete, onAuthError }) {
+export function useChat({ token, onTurnComplete, onCartUpdate, onAuthError }) {
   const [sessionId, setSessionId] = useState(
     () => localStorage.getItem(SESSION_KEY) || ""
   );
@@ -141,6 +141,18 @@ export function useChat({ token, onTurnComplete, onAuthError }) {
                 )
               );
             } else if (event.type === "tool_result") {
+              if (
+                onCartUpdate &&
+                ["add_to_cart", "view_cart", "set_cart_quantity", "clear_cart"].includes(
+                  event.tool
+                ) &&
+                event.data &&
+                typeof event.data === "object" &&
+                Array.isArray(event.data.items) &&
+                typeof event.data.total === "number"
+              ) {
+                onCartUpdate(event.data);
+              }
               setMessages((prev) =>
                 prev.map((m) => {
                   if (m.id !== assistantId) return m;
@@ -226,7 +238,7 @@ export function useChat({ token, onTurnComplete, onAuthError }) {
         }
       }
     },
-    [token, sessionId, onTurnComplete, onAuthError]
+    [token, sessionId, onTurnComplete, onCartUpdate, onAuthError]
   );
 
   const retryLast = useCallback(() => {

@@ -66,6 +66,11 @@ const TOOL_LABELS = {
     done: "💰 Saved budget",
     detail: "Saved budget",
   },
+  get_weather_suggestion: {
+    running: "🌤️ Checking weather & time...",
+    done: "🌤️ Checked weather & time",
+    detail: "Checked weather & time",
+  },
 };
 
 function isEmptyOrFailed(step) {

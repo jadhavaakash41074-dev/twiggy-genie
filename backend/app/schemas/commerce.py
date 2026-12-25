@@ -57,5 +57,7 @@ class CartItemOut(BaseModel):
 class CartOut(BaseModel):
     items: list[CartItemOut]
     total: int
+    subtotal: int = 0
+    item_count: int = 0
     restaurant_id: str | None = None
     restaurant_name: str | None = None

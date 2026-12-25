@@ -3,15 +3,18 @@ import {
   addToCartApi,
   cancelOrderApi,
   clearCartApi,
+  createGroupApi,
   fetchCart,
   fetchMe,
   fetchOrderByRef,
   fetchOrders,
+  joinGroupApi,
   setCartQuantityApi,
 } from "./api/client.js";
 import AuthScreen from "./components/AuthScreen.jsx";
 import CartPanel from "./components/CartPanel.jsx";
 import ChatWindow from "./components/ChatWindow.jsx";
+import GroupPanel from "./components/GroupPanel.jsx";
 import ProfileModal from "./components/ProfileModal.jsx";
 import { useChat } from "./hooks/useChat.js";
 import { useVoice } from "./hooks/useVoice.js";
@@ -75,6 +78,75 @@ export default function App() {
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [interimText, setInterimText] = useState("");
+  const [activeGroup, setActiveGroup] = useState(null);
+  const [joinCode, setJoinCode] = useState(() => {
+    try {
+      const code = new URLSearchParams(window.location.search).get("group");
+      return code ? code.trim().toUpperCase() : "";
+    } catch {
+      return "";
+    }
+  });
+  const [joinName, setJoinName] = useState("");
+  const [joinError, setJoinError] = useState("");
+  const [joining, setJoining] = useState(false);
+
+  // Restore saved guest session if landing directly on /?group=GRP-XXXX.
+  useEffect(() => {
+    if (!joinCode) return;
+    try {
+      const raw = localStorage.getItem(`twiggy_group_${joinCode}`);
+      if (raw) {
+        const saved = JSON.parse(raw);
+        if (saved?.code) {
+          setActiveGroup(saved);
+          setJoinCode("");
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [joinCode]);
+
+  async function handleStartGroup(restaurantId) {
+    if (!token) return;
+    try {
+      const res = await createGroupApi(token, restaurantId);
+      const sess = {
+        code: res.code,
+        isHost: true,
+        memberId: res.host_member_id,
+        guestToken: "",
+      };
+      localStorage.setItem(`twiggy_group_${res.code}`, JSON.stringify(sess));
+      setActiveGroup(sess);
+    } catch (err) {
+      window.alert(err.message || "Could not start group order.");
+    }
+  }
+
+  async function handleJoinGroupSubmit(e) {
+    e.preventDefault();
+    if (!joinName.trim()) return;
+    setJoinError("");
+    setJoining(true);
+    try {
+      const res = await joinGroupApi(joinCode, joinName.trim());
+      const sess = {
+        code: res.group_code,
+        isHost: false,
+        memberId: res.member_id,
+        guestToken: res.guest_token,
+      };
+      localStorage.setItem(`twiggy_group_${res.group_code}`, JSON.stringify(sess));
+      setActiveGroup(sess);
+      setJoinCode("");
+    } catch (err) {
+      setJoinError(err.message || "Could not join group order.");
+    } finally {
+      setJoining(false);
+    }
+  }
 
   const announcedRef = useRef(loadAnnouncedMap());
   const seenOrdersRef = useRef(false);
@@ -124,6 +196,7 @@ export default function App() {
   } = useChat({
     token,
     onTurnComplete: () => refreshAllRef.current && refreshAllRef.current(token),
+    onCartUpdate: (cartData) => setCart(cartData),
     onAuthError: handleLogout,
   });
 
@@ -384,7 +457,52 @@ export default function App() {
   }
 
   if (!token || !user) {
-    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+    return (
+      <>
+        <AuthScreen onAuthenticated={handleAuthenticated} />
+        {joinCode && !activeGroup && (
+          <div className="modal-backdrop">
+            <div className="modal-card" role="dialog" aria-modal="true" aria-label="Join group order">
+              <div className="modal-header">
+                <h3>👥 Join Group Order {joinCode}</h3>
+                <button type="button" className="icon-btn" onClick={() => setJoinCode("")}>
+                  Close
+                </button>
+              </div>
+              <form className="form-stack" onSubmit={handleJoinGroupSubmit}>
+                <div className="field">
+                  <label htmlFor="guest-name-input">Your name</label>
+                  <input
+                    id="guest-name-input"
+                    type="text"
+                    value={joinName}
+                    onChange={(e) => setJoinName(e.target.value)}
+                    placeholder="Enter your name"
+                    required
+                  />
+                </div>
+                {joinError && <div className="auth-error">{joinError}</div>}
+                <button type="submit" className="submit-btn" disabled={joining}>
+                  {joining ? "Joining..." : "Join group"}
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+        {activeGroup && (
+          <GroupPanel
+            code={activeGroup.code}
+            token={token}
+            user={user}
+            onUserUpdated={(updated) => setUser(updated)}
+            isHost={Boolean(activeGroup.isHost)}
+            memberId={activeGroup.memberId}
+            guestToken={activeGroup.guestToken || ""}
+            onClose={() => setActiveGroup(null)}
+          />
+        )}
+      </>
+    );
   }
 
   const cartItemCount = (cart.items || []).reduce((sum, i) => sum + (i.quantity || 0), 0);
@@ -480,6 +598,7 @@ export default function App() {
           onRetry={retryLast}
           onAddDish={handleAddDish}
           onPreviewDecision={markPreviewDecision}
+          onStartGroup={handleStartGroup}
           voice={{ ...voice, interimText }}
         />
         <CartPanel
@@ -509,6 +628,49 @@ export default function App() {
             refreshCart(token);
           }}
           onClose={() => setProfileOpen(false)}
+        />
+      )}
+
+      {joinCode && !activeGroup && (
+        <div className="modal-backdrop">
+          <div className="modal-card" role="dialog" aria-modal="true" aria-label="Join group order">
+            <div className="modal-header">
+              <h3>👥 Join Group Order {joinCode}</h3>
+              <button type="button" className="icon-btn" onClick={() => setJoinCode("")}>
+                Close
+              </button>
+            </div>
+            <form className="form-stack" onSubmit={handleJoinGroupSubmit}>
+              <div className="field">
+                <label htmlFor="guest-name-auth">Your name</label>
+                <input
+                  id="guest-name-auth"
+                  type="text"
+                  value={joinName}
+                  onChange={(e) => setJoinName(e.target.value)}
+                  placeholder="Enter your name"
+                  required
+                />
+              </div>
+              {joinError && <div className="auth-error">{joinError}</div>}
+              <button type="submit" className="submit-btn" disabled={joining}>
+                {joining ? "Joining..." : "Join group"}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {activeGroup && (
+        <GroupPanel
+          code={activeGroup.code}
+          token={token}
+          user={user}
+          onUserUpdated={(updated) => setUser(updated)}
+          isHost={Boolean(activeGroup.isHost)}
+          memberId={activeGroup.memberId}
+          guestToken={activeGroup.guestToken || ""}
+          onClose={() => setActiveGroup(null)}
         />
       )}
     </div>

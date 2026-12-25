@@ -6,12 +6,19 @@ async function parseJsonOrError(resp) {
     data = null;
   }
   if (!resp.ok) {
-    const detail =
-      (data && typeof data.detail === "string" && data.detail) ||
-      (data && Array.isArray(data.detail) && data.detail[0]?.msg) ||
-      `Request failed (${resp.status})`;
+    let detail = `Request failed (${resp.status})`;
+    let code = null;
+    if (data && typeof data.detail === "string") {
+      detail = data.detail;
+    } else if (data && data.detail && typeof data.detail === "object" && !Array.isArray(data.detail)) {
+      detail = data.detail.message || detail;
+      code = data.detail.code || null;
+    } else if (data && Array.isArray(data.detail) && data.detail[0]?.msg) {
+      detail = data.detail[0].msg;
+    }
     const err = new Error(detail);
     err.status = resp.status;
+    if (code) err.code = code;
     throw err;
   }
   return data;
@@ -129,6 +136,115 @@ export async function cancelOrderApi(token, orderRef) {
       headers: { Authorization: `Bearer ${token}` },
     }
   );
+  return parseJsonOrError(resp);
+}
+
+export async function fetchWeather(city) {
+  if (!city) return null;
+  try {
+    const resp = await fetch(`/api/weather?city=${encodeURIComponent(city)}`);
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return data && data.available ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchPublicMenuApi(restaurantId, token = "") {
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  const resp = await fetch(
+    `/api/restaurants/${encodeURIComponent(
+      restaurantId
+    )}/menu?include_unsafe=true&include_over_budget=true&limit=30`,
+    { headers }
+  );
+  return parseJsonOrError(resp);
+}
+
+export async function createGroupApi(token, restaurantId) {
+  const resp = await fetch("/api/groups", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ restaurant_id: restaurantId }),
+  });
+  return parseJsonOrError(resp);
+}
+
+export async function fetchGroupApi(code) {
+  const resp = await fetch(`/api/groups/${encodeURIComponent(code)}`);
+  return parseJsonOrError(resp);
+}
+
+export async function joinGroupApi(code, displayName) {
+  const resp = await fetch(`/api/groups/${encodeURIComponent(code)}/join`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ display_name: displayName }),
+  });
+  return parseJsonOrError(resp);
+}
+
+export async function addGroupItemApi(
+  code,
+  dishId,
+  quantity = 1,
+  { token = "", guestToken = "" } = {}
+) {
+  const headers = { "Content-Type": "application/json" };
+  if (guestToken) {
+    headers["X-Guest-Token"] = guestToken;
+  } else if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const resp = await fetch(`/api/groups/${encodeURIComponent(code)}/items`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ dish_id: dishId, quantity }),
+  });
+  return parseJsonOrError(resp);
+}
+
+export async function deleteGroupItemApi(
+  code,
+  itemId,
+  { token = "", guestToken = "" } = {}
+) {
+  const headers = {};
+  if (guestToken) {
+    headers["X-Guest-Token"] = guestToken;
+  } else if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const resp = await fetch(
+    `/api/groups/${encodeURIComponent(code)}/items/${encodeURIComponent(itemId)}`,
+    {
+      method: "DELETE",
+      headers,
+    }
+  );
+  return parseJsonOrError(resp);
+}
+
+export async function placeGroupOrderApi(
+  token,
+  code,
+  { confirmationId = null, confirmHighValue = false } = {}
+) {
+  const resp = await fetch(`/api/groups/${encodeURIComponent(code)}/place`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({
+      confirmation_id: confirmationId || undefined,
+      confirm_high_value: confirmHighValue,
+    }),
+  });
   return parseJsonOrError(resp);
 }
 

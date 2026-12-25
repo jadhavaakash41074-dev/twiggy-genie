@@ -187,6 +187,8 @@ async def view_cart(session: AsyncSession, user_id: int) -> CartOut:
     return CartOut(
         items=items,
         total=total,
+        subtotal=total,
+        item_count=sum(i.quantity for i in items),
         restaurant_id=restaurant_id,
         restaurant_name=restaurant_name,
     )

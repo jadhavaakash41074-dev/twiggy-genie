@@ -26,7 +26,7 @@ from app.config import settings
 from app.models.user import User
 from app.schemas.agent import AgentChatResponse, AgentToolCall
 from app.schemas.auth import ProfileUpdateRequest
-from app.services import cart_service, order_service, restaurant_service
+from app.services import cart_service, order_service, restaurant_service, weather_service
 from app.services.auth_service import update_user_profile
 
 logger = logging.getLogger(__name__)
@@ -85,6 +85,7 @@ Ordering Workflow:
   * "jain" -> rely on the user's diet profile (get_menu/search_dishes already filter jain_friendly dishes) and pass veg_only=true; search open restaurants without query="jain".
   * "light" -> use lower max_price, max_spice=1, or cuisine="Healthy" if available.
   * "gluten free" -> rely on the user's gluten allergen profile filter (do NOT search text "gluten free"). If the dataset cannot guarantee anything beyond allergen tags, state that honestly.
+- Weather & time suggestion rule: ONLY when the user asks an open-ended suggestion question ("suggest something", "what should I eat", "kuch suggest karo", "kya khau", or "weather-based suggestion"), you may call get_weather_suggestion first to check current weather and Asia/Kolkata time-of-day (rain -> warm snacks/soup; hot >32C -> cool drinks/salads/desserts; cold <18C -> soup/hot comfort food; morning -> breakfast; afternoon -> lunch; evening -> snacks; late night -> light food). Mention the weather/time in ONE crisp line, then search real dishes with search_dishes respecting diet, allergens, and budget. Do NOT check weather on every message.
 - Allergen & diet confirmation rule: Whenever the user mentions an allergy OR the user's profile has allergens relevant to the request, explicitly state in ONE short line that those items are kept out (e.g. "I have kept soy items out for you.") — EVERY time, even in restaurant-first flow before showing the menu. Similarly, when the user states a diet preference (vegetarian, Jain, eggetarian, etc.), explicitly confirm it in one short line. Only claim a dish is safe if tool results actually filtered it.
 - When recommending a restaurant, always mention its city and distance in your reply too, e.g. "Sweet Corner 85 in Bengaluru is about 3.2 km away and should arrive in 23 min."
 - Menu craving filter: When showing a menu for a craving, pass matching filters to get_menu (for spicy use min_spice=2; for mild/light use max_spice=1; for a dish name use query) with limit=8. Only use a larger limit when the user asks for the full menu or more dishes.
@@ -92,6 +93,7 @@ Ordering Workflow:
 - Budget dish filter: get_menu automatically hides dishes priced above the user's budget by default (include_over_budget=false). Only pass include_over_budget=true when the user asks for the full menu.
 - Order code rule: Always refer to orders by their order_code (like TG-ABC123), NEVER by raw numeric order id.
 - Usual order rule: If the user says "Order my usual" (or "Mera usual order karo") or asks to reorder their last order, use the Recent Order History shown below (exact dish_id and quantity) to check/add items with add_to_cart, confirm the preview, and never auto-place without explicit confirmation.
+- Group order rule: If the user asks about starting a group order, explain in 2 short lines that they can click the "Group order" button on any restaurant card to get a shareable invite link (`/?group=GRP-XXXX`) where friends can join and add their dishes. Do not claim to create a group yourself.
 - If quantity or number of people is unclear when adding to cart, ask before adding.
 - Menu filtering: get_menu already hides dishes unsafe for the user's diet and allergens by default. NEVER pass include_unsafe=true unless the user explicitly asks to see everything/unsafe dishes, and even then warn clearly about each unsafe dish.
 - Cart awareness: the current cart and active order shown below are ground truth (the user may have added or changed items manually using UI buttons). Acknowledge existing cart items naturally when relevant (e.g. "You already have 1 Masala Dosa in your cart.").
@@ -110,6 +112,7 @@ Guardrails & Grounding (STRICT):
 - If you have not called a tool yet in this turn and the user asked for food or restaurants, your first action is a tool call — never reply with made-up place names.
 - Never invent prices, ratings, distance, ETA, confirmation IDs, order codes, or offers. Only repeat exact numbers returned by tool results.
 - Cart quantity and total: only state what view_cart or preview_order returned. After add_to_cart, do not guess the new quantity. If unsure, call view_cart before telling the user.
+- Strict cart-reporting rule (applies to add, remove, and quantity changes): After adding, removing, or changing quantity, state item quantities and total ONLY from the full cart state in the latest tool result. Never say "pehle se thi", "already had", "ab total X ho gayi", or write a "Correction:" line unless the tool result explicitly shows it. If cart state is not in the tool result, call view_cart before replying. No guessing.
 - If search returns nothing, say honestly that nothing matched and suggest a different search. Never fill the gap with made-up names.
 - Never claim an action (like clearing the cart, changing quantity, switching restaurants, or placing an order) succeeded unless the tool result confirms it. If a tool returns an error, say so honestly and try a correct approach — never invent success.
 - If a tool returns a guardrail error (allergen, diet, closed restaurant, budget, cross-city, or cart conflict), explain it simply and kindly and offer a safe alternative. Never retry the same blocked item.
@@ -204,6 +207,10 @@ class _SearchDishesArgs(BaseModel):
     limit: int = Field(default=8, description="Maximum number of dish results (default 8, max 20).")
 
 
+class _WeatherSuggestionArgs(BaseModel):
+    pass
+
+
 def _extract_mcp_payload(result: Any) -> Any:
     if getattr(result, "structured_content", None) is not None:
         sc = result.structured_content
@@ -244,7 +251,15 @@ def _summarize_result(tool_name: str, payload: Any, is_error: bool = False) -> s
             code = payload.get("order_code") or f"#{payload.get('id')}"
             return f"Order {code} status={payload.get('status')}, total=Rs {payload.get('total')}"
         if "items" in payload and "total" in payload:
-            return f"Cart {len(payload.get('items') or [])} item(s), total=Rs {payload.get('total')}"
+            cart_items = payload.get("items") or []
+            if not cart_items:
+                return f"Cart is empty, total=Rs {payload.get('total')}"
+            desc = ", ".join(
+                f"{it.get('quantity')}x {it.get('name')}"
+                for it in cart_items
+                if isinstance(it, dict)
+            )
+            return f"Cart: {desc}, total=Rs {payload.get('total')}"
         return json.dumps(payload, default=str)[:220]
     return str(payload)[:220]
 
@@ -693,6 +708,24 @@ def _build_tool_event_data(
             )
         return _sanitize_value(items, secrets)
 
+    if tool_name in ("add_to_cart", "view_cart", "set_cart_quantity", "clear_cart") and isinstance(payload, dict):
+        if "items" in payload and "total" in payload:
+            items = list(payload.get("items") or [])
+            total = int(payload.get("total") or 0)
+            cart_data = {
+                "items": items,
+                "total": total,
+                "subtotal": int(payload.get("subtotal") if payload.get("subtotal") is not None else total),
+                "item_count": int(
+                    payload.get("item_count")
+                    if payload.get("item_count") is not None
+                    else sum(int(i.get("quantity") or 0) for i in items if isinstance(i, dict))
+                ),
+                "restaurant_id": payload.get("restaurant_id"),
+                "restaurant_name": payload.get("restaurant_name"),
+            }
+            return _sanitize_value(cart_data, secrets)
+
     if tool_name == "preview_order" and isinstance(payload, dict):
         # Never expose confirmation_id in streamed SSE payloads.
         preview_data = {
@@ -735,6 +768,26 @@ def _make_mcp_tool(
         try:
             raw_result = await mcp_client.call_tool(tool_name, clean_args)
             payload = _extract_mcp_payload(raw_result)
+            # Ensure add_to_cart always returns the complete authoritative cart state.
+            if tool_name == "add_to_cart":
+                has_full_cart = isinstance(payload, dict) and "items" in payload and "total" in payload
+                if not has_full_cart:
+                    vc_result = await mcp_client.call_tool("view_cart", {})
+                    vc_payload = _extract_mcp_payload(vc_result)
+                    if isinstance(vc_payload, dict) and "items" in vc_payload and "total" in vc_payload:
+                        payload = vc_payload
+                if isinstance(payload, dict) and "items" in payload and "total" in payload:
+                    items = payload.get("items") or []
+                    total = int(payload.get("total") or 0)
+                    payload = {
+                        **payload,
+                        "subtotal": int(payload.get("subtotal") if payload.get("subtotal") is not None else total),
+                        "item_count": int(
+                            payload.get("item_count")
+                            if payload.get("item_count") is not None
+                            else sum(int(i.get("quantity") or 0) for i in items if isinstance(i, dict))
+                        ),
+                    }
             summary = _scrub_secrets(_summarize_result(tool_name, payload), secrets)
             recorded_calls.append(
                 AgentToolCall(
@@ -925,7 +978,14 @@ def _make_set_cart_quantity_tool(
                 )
             )
             if on_event is not None:
-                await on_event({"type": "tool_result", "tool": "set_cart_quantity", "summary": summary})
+                await on_event(
+                    {
+                        "type": "tool_result",
+                        "tool": "set_cart_quantity",
+                        "summary": summary,
+                        "data": _build_tool_event_data("set_cart_quantity", payload, secrets),
+                    }
+                )
             return json.dumps(payload, default=str)
         except HTTPException as exc:
             err_msg = str(exc.detail)
@@ -991,7 +1051,14 @@ def _make_clear_cart_tool(
                 )
             )
             if on_event is not None:
-                await on_event({"type": "tool_result", "tool": "clear_cart", "summary": summary})
+                await on_event(
+                    {
+                        "type": "tool_result",
+                        "tool": "clear_cart",
+                        "summary": summary,
+                        "data": _build_tool_event_data("clear_cart", payload, secrets),
+                    }
+                )
             return json.dumps(payload, default=str)
         except Exception as exc:
             logger.warning("Failed clearing cart: %s", type(exc).__name__)
@@ -1151,6 +1218,51 @@ def _make_search_dishes_tool(
     )
 
 
+def _make_get_weather_suggestion_tool(
+    user: User,
+    recorded_calls: list[AgentToolCall],
+    secrets: list[str],
+    on_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+) -> StructuredTool:
+    async def _get_weather_suggestion() -> str:
+        if on_event is not None:
+            await on_event({"type": "tool_start", "tool": "get_weather_suggestion", "args": {}})
+        weather = await weather_service.get_weather(user.city)
+        suggestion = weather_service.build_weather_time_suggestion(weather)
+        if weather:
+            summary = f"{weather['city']} {weather['temperature']}C, {weather['condition']} ({suggestion['time_of_day']})"
+        else:
+            summary = f"Weather unavailable ({suggestion['time_of_day']})"
+        summary = _scrub_secrets(summary, secrets)
+        recorded_calls.append(
+            AgentToolCall(
+                tool="get_weather_suggestion",
+                args={},
+                result_summary=summary,
+            )
+        )
+        if on_event is not None:
+            await on_event(
+                {
+                    "type": "tool_result",
+                    "tool": "get_weather_suggestion",
+                    "summary": summary,
+                }
+            )
+        return json.dumps(suggestion, default=str)
+
+    return StructuredTool.from_function(
+        coroutine=_get_weather_suggestion,
+        name="get_weather_suggestion",
+        description=(
+            "Get the current weather for the user's city and the current Asia/Kolkata time-of-day food suggestion hint. "
+            "Use ONLY for open-ended suggestion requests (e.g. 'suggest something', 'what should I eat', 'kuch suggest karo'). "
+            "Always follow up with search_dishes using real results — never invent dish names."
+        ),
+        args_schema=_WeatherSuggestionArgs,
+    )
+
+
 async def run_agent_turn(
     *,
     db: AsyncSession,
@@ -1162,6 +1274,7 @@ async def run_agent_turn(
     llm: BaseChatModel | None = None,
     fallback_llm: BaseChatModel | None = None,
     mcp_client_factory: Callable[[str], AbstractAsyncContextManager[Client]] | None = None,
+    usage_collector: dict[str, Any] | None = None,
 ) -> AgentChatResponse:
     active_model_name, active_role = get_active_model_info()
     if llm is None:
@@ -1206,6 +1319,7 @@ async def run_agent_turn(
             tools.append(_make_clear_cart_tool(db, user, recorded_calls, secrets))
             tools.append(_make_save_budget_tool(db, user, recorded_calls, secrets))
             tools.append(_make_search_dishes_tool(db, user, recorded_calls, secrets))
+            tools.append(_make_get_weather_suggestion_tool(user, recorded_calls, secrets))
 
             llm_with_tools = llm.bind_tools(tools)
             current_model_name = active_model_name
@@ -1226,6 +1340,19 @@ async def run_agent_turn(
                     try:
                         response = await llm_with_tools.ainvoke(messages)
                         logger.info("model=%s (%s)", current_model_name, current_role)
+                        if usage_collector is not None:
+                            usage_collector["requests"] = int(usage_collector.get("requests", 0)) + 1
+                            models_used = usage_collector.setdefault("models", [])
+                            if current_model_name not in models_used:
+                                models_used.append(current_model_name)
+                            um = getattr(response, "usage_metadata", None)
+                            if isinstance(um, dict):
+                                in_tok = um.get("input_tokens")
+                                out_tok = um.get("output_tokens")
+                                if isinstance(in_tok, int) and isinstance(out_tok, int):
+                                    usage_collector["tokens_available"] = True
+                                    usage_collector["input_tokens"] = int(usage_collector.get("input_tokens", 0)) + in_tok
+                                    usage_collector["output_tokens"] = int(usage_collector.get("output_tokens", 0)) + out_tok
                         return {"messages": [response]}
                     except Exception as exc:
                         if not _is_rate_limit_or_google_error(exc):
@@ -1407,6 +1534,14 @@ async def stream_agent_turn(
                         secrets,
                         on_event=_emit,
                         result_collector=captured_tool_results,
+                    )
+                )
+                tools.append(
+                    _make_get_weather_suggestion_tool(
+                        user,
+                        recorded_calls,
+                        secrets,
+                        on_event=_emit,
                     )
                 )
 

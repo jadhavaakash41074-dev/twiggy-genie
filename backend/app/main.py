@@ -13,8 +13,10 @@ from app.routers.agent import router as agent_router
 from app.routers.auth import router as auth_router
 from app.routers.cart import router as cart_router
 from app.routers.eval_token import router as eval_token_router
+from app.routers.groups import router as groups_router
 from app.routers.orders import router as orders_router
 from app.routers.restaurants import router as restaurants_router
+from app.routers.weather import router as weather_router
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist"
 
@@ -34,6 +36,8 @@ app.include_router(cart_router)
 app.include_router(orders_router)
 app.include_router(eval_token_router)
 app.include_router(agent_router)
+app.include_router(weather_router)
+app.include_router(groups_router)
 
 
 @app.get("/health")

@@ -60,7 +60,7 @@ function buildMenuPrompt(rest, lastCraving) {
   return `${base}, matching ${craving}`;
 }
 
-function RestaurantCard({ rest, disabled, onOpenMenu }) {
+function RestaurantCard({ rest, disabled, onOpenMenu, onStartGroup }) {
   const locLine = formatLocationLine(rest.city, rest.distance_km, rest.eta_minutes);
 
   return (
@@ -87,14 +87,26 @@ function RestaurantCard({ rest, disabled, onOpenMenu }) {
 
       {locLine && <div className="food-card-location">{locLine}</div>}
 
-      <button
-        type="button"
-        className="card-action-btn secondary"
-        disabled={disabled}
-        onClick={() => onOpenMenu(rest)}
-      >
-        View menu
-      </button>
+      <div className="card-btn-row">
+        <button
+          type="button"
+          className="card-action-btn secondary"
+          disabled={disabled}
+          onClick={() => onOpenMenu(rest)}
+        >
+          View menu
+        </button>
+        {onStartGroup && rest.is_open && (
+          <button
+            type="button"
+            className="card-action-btn group-btn"
+            disabled={disabled}
+            onClick={() => onStartGroup(rest.id)}
+          >
+            Group order
+          </button>
+        )}
+      </div>
     </article>
   );
 }
@@ -274,6 +286,7 @@ export default function ResultCards({
   onSendMessage,
   onAddDish,
   onPreviewDecision,
+  onStartGroup,
 }) {
   if (!steps || steps.length === 0) return null;
 
@@ -291,6 +304,7 @@ export default function ResultCards({
                   rest={rest}
                   disabled={streaming}
                   onOpenMenu={(r) => onSendMessage(buildMenuPrompt(r, lastCraving))}
+                  onStartGroup={onStartGroup}
                 />
               ))}
             </div>
