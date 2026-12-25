@@ -10,6 +10,12 @@ class Order(Base):
     __tablename__ = "orders"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    order_code: Mapped[str | None] = mapped_column(
+        String(16),
+        unique=True,
+        index=True,
+        nullable=True,
+    )
     user_id: Mapped[int] = mapped_column(
         Integer,
         ForeignKey("users.id", ondelete="CASCADE"),

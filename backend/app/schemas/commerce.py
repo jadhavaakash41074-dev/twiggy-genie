@@ -15,6 +15,7 @@ class RestaurantOut(BaseModel):
     price_band: int
     lat: float
     lng: float
+    distance_km: float | None = None
     eta_minutes: int
 
 
@@ -31,11 +32,17 @@ class DishOut(BaseModel):
     price: int
     prep_minutes: int
     rating: float
+    unsafe_reason: str | None = None
+    over_budget: bool = False
 
 
 class CartAddRequest(BaseModel):
     dish_id: str
     quantity: int = Field(default=1, gt=0)
+
+
+class CartSetQuantityRequest(BaseModel):
+    quantity: int = Field(..., ge=0)
 
 
 class CartItemOut(BaseModel):
@@ -51,3 +58,4 @@ class CartOut(BaseModel):
     items: list[CartItemOut]
     total: int
     restaurant_id: str | None = None
+    restaurant_name: str | None = None

@@ -51,19 +51,19 @@ async def list_orders_endpoint(
     return await list_orders(db, current_user)
 
 
-@router.get("/orders/{order_id}", response_model=OrderOut)
+@router.get("/orders/{order_ref}", response_model=OrderOut)
 async def get_order_endpoint(
-    order_id: int,
+    order_ref: str,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> OrderOut:
-    return await get_order(db, current_user, order_id)
+    return await get_order(db, current_user, order_ref)
 
 
-@router.post("/orders/{order_id}/cancel", response_model=OrderOut)
+@router.post("/orders/{order_ref}/cancel", response_model=OrderOut)
 async def cancel_order_endpoint(
-    order_id: int,
+    order_ref: str,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> OrderOut:
-    return await cancel_order(db, current_user, order_id)
+    return await cancel_order(db, current_user, order_ref)

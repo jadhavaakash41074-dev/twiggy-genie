@@ -5,6 +5,7 @@ from sqlalchemy import exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.restaurant import Dish, Restaurant
+from app.services.guardrail_service import get_dish_unsafe_reason
 
 MAX_LIMIT = 100
 MAX_TRAVEL_MINUTES = 180
@@ -96,6 +97,20 @@ async def search_restaurants(
     return list(result.scalars().all())
 
 
+def compute_distance_km(
+    restaurant: Restaurant,
+    user_city: str | None,
+) -> float | None:
+    center = (
+        CITY_CENTERS.get(user_city.strip().lower())
+        if user_city and user_city.strip()
+        else None
+    )
+    if center is None:
+        return None
+    return round(haversine_km(center[0], center[1], restaurant.lat, restaurant.lng), 1)
+
+
 def compute_eta(
     restaurant: Restaurant,
     user_city: str | None,
@@ -130,6 +145,7 @@ async def get_menu(
     min_spice: int | None = None,
     max_spice: int | None = None,
     max_price: int | None = None,
+    query: str | None = None,
     limit: int | None = None,
 ) -> list[Dish]:
     stmt = select(Dish).where(Dish.restaurant_id == restaurant_id)
@@ -141,9 +157,92 @@ async def get_menu(
         stmt = stmt.where(Dish.spice_level <= max_spice)
     if max_price is not None:
         stmt = stmt.where(Dish.price <= max_price)
+    if query and query.strip():
+        stmt = stmt.where(Dish.name.ilike(f"%{query.strip()}%"))
     stmt = stmt.order_by(Dish.name.asc())
     if limit is not None:
         safe_limit = min(max(limit, 1), MAX_LIMIT)
         stmt = stmt.limit(safe_limit)
     result = await session.execute(stmt)
     return list(result.scalars().all())
+
+
+def filter_menu_for_user(
+    dishes: Sequence[Dish],
+    user_diet: str | None,
+    user_allergens: Sequence[str] | None,
+    *,
+    include_unsafe: bool = False,
+    limit: int | None = None,
+) -> list[tuple[Dish, str | None]]:
+    """Filter menu dishes against user diet & allergens.
+
+    When include_unsafe is False, drops unsafe dishes BEFORE applying limit.
+    When include_unsafe is True, keeps all dishes and attaches unsafe_reason.
+    """
+    results: list[tuple[Dish, str | None]] = []
+    for dish in dishes:
+        reason = get_dish_unsafe_reason(
+            user_diet,
+            user_allergens,
+            dish.veg_type,
+            dish.jain_friendly,
+            dish.allergens or [],
+        )
+        if reason is not None and not include_unsafe:
+            continue
+        results.append((dish, reason))
+        if limit is not None and len(results) >= limit:
+            break
+    return results
+
+
+def _dish_dedupe_key(name: str) -> str:
+    return " ".join(name.strip().lower().split())
+
+
+def prepare_menu_for_user(
+    dishes: Sequence[Dish],
+    user_diet: str | None,
+    user_allergens: Sequence[str] | None,
+    *,
+    user_budget: int | None = None,
+    include_unsafe: bool = False,
+    include_over_budget: bool = False,
+    limit: int | None = None,
+) -> list[tuple[Dish, str | None, bool]]:
+    """Filter menu by profile, dedupe by name+variant, apply budget filter, sort rating desc."""
+    best_by_key: dict[str, tuple[Dish, str | None, bool]] = {}
+    for dish in dishes:
+        reason = get_dish_unsafe_reason(
+            user_diet,
+            user_allergens,
+            dish.veg_type,
+            dish.jain_friendly,
+            dish.allergens or [],
+        )
+        if reason is not None and not include_unsafe:
+            continue
+
+        unit_price = int(round(dish.price))
+        over_budget = user_budget is not None and unit_price > user_budget
+        if over_budget and not include_over_budget:
+            continue
+
+        key = _dish_dedupe_key(dish.name)
+        existing = best_by_key.get(key)
+        if existing is None or (dish.rating, -unit_price) > (existing[0].rating, -int(round(existing[0].price))):
+            best_by_key[key] = (dish, reason, over_budget)
+
+    ordered = sorted(
+        best_by_key.values(),
+        key=lambda tup: (
+            1 if tup[2] else 0,
+            -float(tup[0].rating),
+            int(round(tup[0].price)),
+            tup[0].name.lower(),
+        ),
+    )
+    if limit is not None:
+        ordered = ordered[:limit]
+    return ordered

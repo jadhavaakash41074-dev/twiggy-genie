@@ -66,3 +66,8 @@ evals/results/*
 Thumbs.db
 *.log
 hackathon-session.md
+
+# Scratch / Temp JSON
+scratch/
+*.scratch.json
+tmp_*.json

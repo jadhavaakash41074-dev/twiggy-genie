@@ -14,6 +14,8 @@ class PreviewResponse(BaseModel):
     confirmation_id: str
     restaurant_id: str
     restaurant_name: str
+    restaurant_city: str | None = None
+    distance_km: float | None = None
     items: list[CartItemOut]
     total: int
     eta_minutes: int
@@ -40,6 +42,7 @@ class OrderItemOut(BaseModel):
 
 class OrderOut(BaseModel):
     id: int
+    order_code: str
     restaurant_id: str
     restaurant_name: str
     status: str

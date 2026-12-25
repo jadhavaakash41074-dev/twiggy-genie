@@ -105,6 +105,7 @@ async def search_restaurants(
                 price_band=r.price_band,
                 lat=r.lat,
                 lng=r.lng,
+                distance_km=restaurant_service.compute_distance_km(r, user.city),
                 eta_minutes=restaurant_service.compute_eta(
                     r,
                     user.city,
@@ -118,11 +119,16 @@ async def search_restaurants(
 @mcp.tool(
     description=(
         "Get the menu of a specific restaurant by restaurant_id. "
-        "Optional SQL-level filters: veg_only, min_spice (0-5), max_spice (0-5), "
-        "max_price (in integer rupees), limit (default 25, max 100). "
+        "By default (include_unsafe=false, include_over_budget=false), ONLY returns dishes safe for "
+        "the authenticated user's diet and allergens AND priced within the user's budget (if set), "
+        "deduplicated by name+variant and sorted by rating descending. "
+        "Optional filters: veg_only (set true by default for veg-led cuisines like South Indian, Gujarati, Jain, breakfast, chaat, sweets), "
+        "min_spice (0-5; use >=2 for spicy), max_spice (0-5; use <=1 for mild), "
+        "max_price (in integer rupees), query (partial match on dish name), limit (default 8, max 100), "
+        "include_unsafe (default false), include_over_budget (default false; true only when user asks for full menu). "
+        "IMPORTANT: NEVER pass include_unsafe=true unless the user explicitly asks to see unsafe/all dishes, "
+        "and if you do, clearly warn the user about each dish's unsafe_reason. "
         "Prices are in integer rupees and prep_minutes are in minutes. "
-        "The menu may include dishes that violate the user's diet or allergen restrictions; "
-        "guardrails are enforced when adding items via add_to_cart. "
         "Fails with an error if the restaurant does not exist. Requires Authorization Bearer JWT."
     )
 )
@@ -132,11 +138,14 @@ async def get_menu(
     min_spice: int | None = None,
     max_spice: int | None = None,
     max_price: int | None = None,
-    limit: int = 25,
+    query: str | None = None,
+    limit: int = 8,
+    include_unsafe: bool = False,
+    include_over_budget: bool = False,
 ) -> list[DishOut]:
     safe_limit = min(max(limit, 1), MCP_MAX_MENU_LIMIT)
     async with AsyncSessionLocal() as session:
-        await _authenticate(session)
+        user = await _authenticate(session)
         restaurant = await session.get(Restaurant, restaurant_id)
         if restaurant is None:
             raise ToolError(f"Restaurant '{restaurant_id}' not found")
@@ -148,10 +157,21 @@ async def get_menu(
                 min_spice=min_spice,
                 max_spice=max_spice,
                 max_price=max_price,
-                limit=safe_limit,
+                query=query,
+                limit=None,
             )
         except HTTPException as exc:
             raise ToolError(str(exc.detail)) from None
+
+        triples = restaurant_service.prepare_menu_for_user(
+            dishes,
+            user.diet,
+            user.allergens or [],
+            user_budget=user.budget,
+            include_unsafe=include_unsafe,
+            include_over_budget=include_over_budget,
+            limit=safe_limit,
+        )
 
         return [
             DishOut(
@@ -165,8 +185,10 @@ async def get_menu(
                 price=int(round(d.price)),
                 prep_minutes=d.prep_minutes,
                 rating=d.rating,
+                unsafe_reason=unsafe_reason,
+                over_budget=over_budget,
             )
-            for d in dishes
+            for d, unsafe_reason, over_budget in triples
         ]
 
 
@@ -255,13 +277,13 @@ async def place_order(confirmation_id: str) -> OrderOut:
 
 @mcp.tool(
     description=(
-        "Track an order owned by the authenticated user by order_id. "
+        "Track an order owned by the authenticated user by order_code (e.g. TG-ABC123) or numeric order_id. "
         "Updates and returns the live simulated status (PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED, or CANCELLED), "
-        "total (integer rupees), eta_minutes (minutes), delivery snapshot, and ordered items. "
-        "Requires Authorization Bearer JWT."
+        "order_code, total (integer rupees), eta_minutes (minutes), delivery snapshot, and ordered items. "
+        "Always refer to the order by order_code in replies. Requires Authorization Bearer JWT."
     )
 )
-async def track_order(order_id: int) -> OrderOut:
+async def track_order(order_id: int | str) -> OrderOut:
     async with AsyncSessionLocal() as session:
         user = await _authenticate(session)
         try:
@@ -272,12 +294,12 @@ async def track_order(order_id: int) -> OrderOut:
 
 @mcp.tool(
     description=(
-        "Cancel an order owned by the authenticated user by order_id. "
+        "Cancel an order owned by the authenticated user by order_code (e.g. TG-ABC123) or numeric order_id. "
         "Allowed only when the current status is PLACED or ACCEPTED; fails with an error for later statuses or already cancelled orders. "
-        "Returns the updated OrderOut with status CANCELLED. Requires Authorization Bearer JWT."
+        "Returns the updated OrderOut with status CANCELLED and order_code. Requires Authorization Bearer JWT."
     )
 )
-async def cancel_order(order_id: int) -> OrderOut:
+async def cancel_order(order_id: int | str) -> OrderOut:
     async with AsyncSessionLocal() as session:
         user = await _authenticate(session)
         try:

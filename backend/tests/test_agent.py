@@ -234,7 +234,12 @@ async def test_agent_chat_fake_tool_calling_flow_and_token_forwarding():
     )
 
     assert captured["token"] == token
-    assert set(fake_llm.bound_tool_names) == EXPECTED_MCP_TOOLS | {"save_contact_details"}
+    assert set(fake_llm.bound_tool_names) == EXPECTED_MCP_TOOLS | {
+        "save_contact_details",
+        "set_cart_quantity",
+        "clear_cart",
+        "save_budget",
+    }
     assert result.session_id == "sess-flow-1"
     assert "Chaat Hub 1" in result.reply
     assert len(result.tool_calls) == 1
@@ -521,4 +526,1239 @@ async def test_tool_calls_redact_confirmation_id_and_secrets(monkeypatch):
     assert "***" in search_recorded.args["query"]
     track_recorded = next(tc for tc in result.tool_calls if tc.tool == "track_order")
     assert track_recorded.result_summary.startswith("ERROR: oops *** ***")
+
+
+class _FakeStreamingLLM:
+    """Fake LLM supporting astream() with AIMessageChunk tool calls + streamed tokens."""
+
+    def __init__(self, turns: list[list[Any]]):
+        self._turns = list(turns)
+        self.bound_tool_names: list[str] = []
+
+    def bind_tools(self, tools: list[Any]) -> "_FakeStreamingLLM":
+        self.bound_tool_names = [t.name for t in tools]
+        return self
+
+    async def astream(self, messages: list[Any]):
+        chunks = self._turns.pop(0) if self._turns else []
+        for chunk in chunks:
+            yield chunk
+
+
+@pytest.mark.asyncio
+async def test_agent_stream_requires_auth():
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post("/api/agent/chat/stream", json={"message": "hi"})
+        assert resp.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_agent_stream_missing_gemini_key_returns_503(monkeypatch):
+    user = _make_user(501)
+    token = create_access_token(user.id)
+
+    async def _override_user():
+        return user
+
+    async def _override_db():
+        yield _mock_db()
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
+    app.dependency_overrides[get_current_user] = _override_user
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(
+                "/api/agent/chat/stream",
+                json={"message": "hi"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert resp.status_code == 503
+    assert "GEMINI_API_KEY" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_agent_stream_events_order_and_secret_redaction(monkeypatch):
+    import json
+    from langchain_core.messages import AIMessageChunk
+
+    from app.services.agent_service import stream_agent_turn
+
+    user = _make_user(502)
+    fake_secret_key = "fake-stream-key-999"
+    fake_token = "fake-stream-token-888"
+    real_conf_id = "stream-real-conf-777"
+    captured: dict[str, Any] = {}
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", fake_secret_key)
+
+    fake_llm = _FakeStreamingLLM(
+        [
+            [
+                AIMessageChunk(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "search_restaurants",
+                            "args": {"veg_only": True, "limit": 2},
+                            "id": "call_s1",
+                            "type": "tool_call",
+                        },
+                        {
+                            "name": "place_order",
+                            "args": {"confirmation_id": real_conf_id},
+                            "id": "call_p1",
+                            "type": "tool_call",
+                        },
+                    ],
+                )
+            ],
+            [
+                AIMessageChunk(content="Chaat "),
+                AIMessageChunk(content="Hub 1 "),
+                AIMessageChunk(content="ready hai!"),
+            ],
+        ]
+    )
+
+    events = [
+        ev
+        async for ev in stream_agent_turn(
+            db=_mock_db(),
+            user=user,
+            user_token=fake_token,
+            message="Order veg food",
+            session_id="stream-sess-1",
+            mcp_url="http://127.0.0.1:8000/mcp",
+            llm=fake_llm,
+            mcp_client_factory=_make_mcp_factory(captured),
+        )
+    ]
+
+    types = [e["type"] for e in events]
+    assert "tool_start" in types
+    assert "tool_result" in types
+    assert "token" in types
+    assert types[-1] == "done"
+    assert types.index("tool_start") < types.index("tool_result") < types.index("token") < types.index("done")
+
+    token_text = "".join(e["text"] for e in events if e["type"] == "token")
+    assert token_text == "Chaat Hub 1 ready hai!"
+
+    done_ev = events[-1]
+    assert done_ev["session_id"] == "stream-sess-1"
+    assert done_ev["reply"] == "Chaat Hub 1 ready hai!"
+
+    # Real confirmation_id was passed to MCP, never leaked in any SSE event.
+    place_sent = next(args for name, args in captured["calls"] if name == "place_order")
+    assert place_sent["confirmation_id"] == real_conf_id
+
+    raw_stream = json.dumps(events)
+    assert real_conf_id not in raw_stream
+    assert fake_token not in raw_stream
+    assert fake_secret_key not in raw_stream
+
+    place_start = next(e for e in events if e["type"] == "tool_start" and e["tool"] == "place_order")
+    assert place_start["args"] == {"confirmation_id": "***"}
+
+
+@pytest.mark.asyncio
+async def test_agent_stream_endpoint_headers_and_sse(monkeypatch):
+    import json
+    from langchain_core.messages import AIMessageChunk
+
+    user = _make_user(503)
+    token = create_access_token(user.id)
+    captured: dict[str, Any] = {}
+
+    async def _override_user():
+        return user
+
+    async def _override_db():
+        yield _mock_db()
+
+    fake_llm = _FakeStreamingLLM(
+        [
+            [
+                AIMessageChunk(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "search_restaurants",
+                            "args": {"veg_only": True},
+                            "id": "call_sse_1",
+                            "type": "tool_call",
+                        }
+                    ],
+                )
+            ],
+            [AIMessageChunk(content="Namaste "), AIMessageChunk(content="foodie!")],
+        ]
+    )
+
+    app.dependency_overrides[get_current_user] = _override_user
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        with patch("app.routers.agent.build_llm", return_value=fake_llm), patch(
+            "app.services.agent_service.Client",
+            side_effect=lambda transport, timeout=60.0: _make_mcp_factory(captured)(
+                transport.headers["Authorization"].split()[1]
+            ),
+        ):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                resp = await client.post(
+                    "/api/agent/chat/stream",
+                    json={"message": "veg food", "session_id": "sse-ep-1"},
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    assert resp.headers.get("cache-control") == "no-cache"
+    assert resp.headers.get("x-accel-buffering") == "no"
+
+    parsed = [
+        json.loads(line[5:].strip())
+        for line in resp.text.splitlines()
+        if line.startswith("data:")
+    ]
+    assert [e["type"] for e in parsed] == ["tool_start", "tool_result", "token", "token", "done"]
+    assert parsed[-1]["reply"] == "Namaste foodie!"
+
+
+class _FakeCartStore:
+    """In-memory fake DB state for testing cart_service.set_cart_quantity & clear_cart."""
+
+    def __init__(self, dishes: dict[str, Any], restaurants: dict[str, Any]):
+        self.dishes = dishes
+        self.restaurants = restaurants
+        self.items: list[Any] = []
+        self._next_id = 1
+
+    def add(self, obj: Any) -> None:
+        if getattr(obj, "id", None) is None:
+            obj.id = self._next_id
+            self._next_id += 1
+        self.items.append(obj)
+
+    async def delete(self, obj: Any) -> None:
+        self.items = [i for i in self.items if i is not obj]
+
+    async def commit(self) -> None:
+        pass
+
+    async def refresh(self, obj: Any) -> None:
+        pass
+
+    async def get(self, model: Any, pk: Any) -> Any:
+        name = getattr(model, "__name__", "")
+        if name == "Restaurant":
+            return self.restaurants.get(pk)
+        if name == "Dish":
+            return self.dishes.get(pk)
+        return None
+
+    async def execute(self, stmt: Any) -> Any:
+        sql = str(stmt)
+        if "DELETE FROM cart_items" in sql:
+            self.items.clear()
+            return SimpleNamespace()
+        if "FROM cart_items JOIN dishes" in sql:
+            rows = [(ci, self.dishes[ci.dish_id]) for ci in self.items]
+            return SimpleNamespace(all=lambda: rows)
+        if "FROM cart_items" in sql:
+            items = list(self.items)
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: items))
+        if "FROM dishes JOIN restaurants" in sql:
+            params = stmt.compile().params
+            dish_id = next(iter(params.values()), None)
+            dish = self.dishes.get(dish_id)
+            row = (dish, self.restaurants[dish.restaurant_id]) if dish else None
+            return SimpleNamespace(first=lambda: row)
+        raise AssertionError(f"Unexpected SQL in fake store: {sql}")
+
+
+@pytest.mark.asyncio
+async def test_set_cart_quantity_and_clear_cart_service():
+    from fastapi import HTTPException
+
+    from app.models.cart import CartItem
+    from app.models.restaurant import Dish, Restaurant
+    from app.services import cart_service
+
+    user = _make_user(601, city="Bengaluru")
+    r1 = Restaurant(
+        id="R085",
+        name="Sweet Corner 85",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.98,
+        lng=77.57,
+        rating=4.6,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    d_safe = Dish(
+        id="D0005",
+        restaurant_id="R085",
+        name="Idli Sambar",
+        veg_type="veg",
+        jain_friendly=True,
+        spice_level=1,
+        allergens=[],
+        price=272.0,
+        prep_minutes=15,
+        rating=4.5,
+    )
+    d_peanut = Dish(
+        id="D0010",
+        restaurant_id="R085",
+        name="Lemon Rice",
+        veg_type="veg",
+        jain_friendly=True,
+        spice_level=2,
+        allergens=["peanut"],
+        price=228.0,
+        prep_minutes=15,
+        rating=4.0,
+    )
+    store = _FakeCartStore(
+        dishes={"D0005": d_safe, "D0010": d_peanut},
+        restaurants={"R085": r1},
+    )
+    store.add(CartItem(user_id=user.id, dish_id="D0005", restaurant_id="R085", quantity=2))
+
+    # 2 -> 1 updates exact quantity and total, includes restaurant_name.
+    c1 = await cart_service.set_cart_quantity(store, user, "D0005", 1)
+    assert c1.total == 272
+    assert c1.items[0].quantity == 1
+    assert c1.restaurant_name == "Sweet Corner 85"
+
+    # Guardrail still blocks peanut allergen dish via set_cart_quantity.
+    with pytest.raises(HTTPException) as exc_info:
+        await cart_service.set_cart_quantity(store, user, "D0010", 1)
+    assert exc_info.value.status_code == 400
+    assert "peanut" in str(exc_info.value.detail).lower()
+
+    # Quantity 0 removes item.
+    c0 = await cart_service.set_cart_quantity(store, user, "D0005", 0)
+    assert c0.items == []
+    assert c0.total == 0
+    assert c0.restaurant_name is None
+
+    # Re-add then clear_cart empties cart.
+    await cart_service.set_cart_quantity(store, user, "D0005", 2)
+    await cart_service.clear_cart(store, user.id)
+    after_clear = await cart_service.view_cart(store, user.id)
+    assert after_clear.items == []
+    assert after_clear.total == 0
+
+
+@pytest.mark.asyncio
+async def test_agent_set_cart_quantity_and_clear_cart_tools():
+    from app.models.cart import CartItem
+    from app.models.restaurant import Dish, Restaurant
+
+    user = _make_user(602, city="Bengaluru")
+    r1 = Restaurant(
+        id="R085",
+        name="Sweet Corner 85",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.98,
+        lng=77.57,
+        rating=4.6,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    d_safe = Dish(
+        id="D0005",
+        restaurant_id="R085",
+        name="Idli Sambar",
+        veg_type="veg",
+        jain_friendly=True,
+        spice_level=1,
+        allergens=[],
+        price=272.0,
+        prep_minutes=15,
+        rating=4.5,
+    )
+    d_peanut = Dish(
+        id="D0010",
+        restaurant_id="R085",
+        name="Lemon Rice",
+        veg_type="veg",
+        jain_friendly=True,
+        spice_level=2,
+        allergens=["peanut"],
+        price=228.0,
+        prep_minutes=15,
+        rating=4.0,
+    )
+    store = _FakeCartStore(
+        dishes={"D0005": d_safe, "D0010": d_peanut},
+        restaurants={"R085": r1},
+    )
+    store.add(CartItem(user_id=user.id, dish_id="D0005", restaurant_id="R085", quantity=2))
+
+    captured: dict[str, Any] = {}
+    fake_llm = _FakeLLM(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "set_cart_quantity",
+                        "args": {"dish_id": "D0005", "quantity": 1},
+                        "id": "call_set_1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "set_cart_quantity",
+                        "args": {"dish_id": "D0010", "quantity": 1},
+                        "id": "call_set_peanut",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "clear_cart",
+                        "args": {},
+                        "id": "call_clear_1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(content="Updated quantity to 1, blocked peanut dish, and cleared cart."),
+        ]
+    )
+
+    result = await run_agent_turn(
+        db=store,
+        user=user,
+        user_token="tok-602",
+        message="ek plate hi kar do",
+        session_id="sess-cart-fix",
+        mcp_url="http://127.0.0.1:8000/mcp",
+        llm=fake_llm,
+        mcp_client_factory=_make_mcp_factory(captured),
+    )
+
+    assert [tc.tool for tc in result.tool_calls] == [
+        "set_cart_quantity",
+        "set_cart_quantity",
+        "clear_cart",
+    ]
+    assert "total=Rs 272" in result.tool_calls[0].result_summary
+    assert result.tool_calls[1].result_summary.startswith("ERROR: Allergen violation")
+    assert "peanut" in result.tool_calls[1].result_summary.lower()
+    assert "Cart cleared" in result.tool_calls[2].result_summary
+    assert store.items == []
+
+
+@pytest.mark.asyncio
+async def test_cart_patch_endpoint_auth_qty_remove_and_allergen():
+    from app.models.cart import CartItem
+    from app.models.restaurant import Dish, Restaurant
+
+    user = _make_user(701, city="Bengaluru")
+    token = create_access_token(user.id)
+    r1 = Restaurant(
+        id="R085",
+        name="Sweet Corner 85",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.98,
+        lng=77.57,
+        rating=4.6,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    d_safe = Dish(
+        id="D0005",
+        restaurant_id="R085",
+        name="Idli Sambar",
+        veg_type="veg",
+        jain_friendly=True,
+        spice_level=1,
+        allergens=[],
+        price=272.0,
+        prep_minutes=15,
+        rating=4.5,
+    )
+    d_peanut = Dish(
+        id="D0010",
+        restaurant_id="R085",
+        name="Lemon Rice",
+        veg_type="veg",
+        jain_friendly=True,
+        spice_level=2,
+        allergens=["peanut"],
+        price=228.0,
+        prep_minutes=15,
+        rating=4.0,
+    )
+    store = _FakeCartStore(
+        dishes={"D0005": d_safe, "D0010": d_peanut},
+        restaurants={"R085": r1},
+    )
+    store.add(CartItem(user_id=user.id, dish_id="D0005", restaurant_id="R085", quantity=2))
+
+    # Auth required
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        unauth = await client.patch("/api/cart/items/D0005", json={"quantity": 1})
+        assert unauth.status_code == 401
+
+    async def _override_user():
+        return user
+
+    async def _override_db():
+        yield store
+
+    app.dependency_overrides[get_current_user] = _override_user
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            headers = {"Authorization": f"Bearer {token}"}
+
+            # 2 -> 1
+            r_dec = await client.patch("/api/cart/items/D0005", json={"quantity": 1}, headers=headers)
+            assert r_dec.status_code == 200
+            body_dec = r_dec.json()
+            assert body_dec["total"] == 272
+            assert body_dec["items"][0]["quantity"] == 1
+            assert body_dec["restaurant_name"] == "Sweet Corner 85"
+
+            # Allergen blocked via PATCH
+            r_alg = await client.patch("/api/cart/items/D0010", json={"quantity": 1}, headers=headers)
+            assert r_alg.status_code == 400
+            assert "peanut" in r_alg.json()["detail"].lower()
+
+            # Negative rejected by schema (422)
+            r_neg = await client.patch("/api/cart/items/D0005", json={"quantity": -1}, headers=headers)
+            assert r_neg.status_code == 422
+
+            # 0 removes item
+            r_zero = await client.patch("/api/cart/items/D0005", json={"quantity": 0}, headers=headers)
+            assert r_zero.status_code == 200
+            assert r_zero.json()["items"] == []
+            assert r_zero.json()["total"] == 0
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_stream_tool_result_includes_structured_data_and_redacts(monkeypatch):
+    import json
+    from langchain_core.messages import AIMessageChunk
+
+    from app.services.agent_service import stream_agent_turn
+
+    user = _make_user(702)
+    fake_secret = "super-secret-stream-key-702"
+    fake_token = "super-secret-stream-jwt-702"
+    real_conf = "real-conf-id-never-stream-702"
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", fake_secret)
+
+    class _RichMCPClient(_FakeMCPClient):
+        async def call_tool(self, name: str, args: dict[str, Any]) -> _FakeCallResult:
+            self.captured["calls"].append((name, args))
+            if name == "get_menu":
+                # 12 dishes -> stream data must cap at 10
+                return _FakeCallResult(
+                    [
+                        {
+                            "id": f"D{i:04d}",
+                            "name": f"Dish {i} {fake_token}",
+                            "price": 150 + i,
+                            "rating": 4.2,
+                            "veg_type": "veg" if i % 2 == 0 else "nonveg",
+                            "spice_level": i % 5,
+                            "allergens": ["peanut"] if i == 1 else [],
+                            "description": "Tasty",
+                        }
+                        for i in range(12)
+                    ]
+                )
+            if name == "preview_order":
+                return _FakeCallResult(
+                    {
+                        "confirmation_id": real_conf,
+                        "restaurant_id": "R085",
+                        "restaurant_name": "Sweet Corner 85",
+                        "items": [{"dish_id": "D0001", "name": "Dosa", "quantity": 1, "price": 200, "line_total": 200}],
+                        "total": 200,
+                        "eta_minutes": 30,
+                        "delivery_address": None,
+                        "address_missing": True,
+                        "mobile_missing": True,
+                        "requires_high_value_confirmation": False,
+                    }
+                )
+            return await super().call_tool(name, args)
+
+    captured: dict[str, Any] = {}
+
+    @asynccontextmanager
+    async def _rich_factory(token: str):
+        yield _RichMCPClient(token, captured)
+
+    fake_llm = _FakeStreamingLLM(
+        [
+            [
+                AIMessageChunk(
+                    content="",
+                    tool_calls=[
+                        {"name": "get_menu", "args": {"restaurant_id": "R085"}, "id": "c_m", "type": "tool_call"},
+                        {"name": "preview_order", "args": {}, "id": "c_p", "type": "tool_call"},
+                    ],
+                )
+            ],
+            [AIMessageChunk(content="Here is your menu and preview!")],
+        ]
+    )
+
+    events = [
+        ev
+        async for ev in stream_agent_turn(
+            db=_mock_db(),
+            user=user,
+            user_token=fake_token,
+            message="menu and preview",
+            session_id="sess-702",
+            mcp_url="http://127.0.0.1:8000/mcp",
+            llm=fake_llm,
+            mcp_client_factory=_rich_factory,
+        )
+    ]
+
+    menu_ev = next(e for e in events if e["type"] == "tool_result" and e["tool"] == "get_menu")
+    assert "data" in menu_ev
+    assert len(menu_ev["data"]) == 8
+    assert menu_ev["has_more"] is True
+    first_dish = menu_ev["data"][0]
+    for key in ("id", "name", "price", "rating", "is_veg", "spice_level", "allergens", "description"):
+        assert key in first_dish
+    assert first_dish["is_veg"] is True
+    assert fake_token not in first_dish["name"]
+
+    preview_ev = next(e for e in events if e["type"] == "tool_result" and e["tool"] == "preview_order")
+    assert "data" in preview_ev
+    assert preview_ev["data"]["restaurant_name"] == "Sweet Corner 85"
+    assert "confirmation_id" not in preview_ev["data"]
+
+    raw_json = json.dumps(events)
+    assert real_conf not in raw_json
+    assert fake_token not in raw_json
+    assert fake_secret not in raw_json
+
+
+@pytest.mark.asyncio
+async def test_signup_without_budget_is_null_and_me_returns_null():
+    from app.schemas.auth import ProfileUpdateRequest, SignupRequest, UserResponse
+
+    req = SignupRequest(
+        email="nobudget@example.com",
+        password="secret",
+        name="Suraj Test",
+        city="Bengaluru",
+        diet="veg",
+        allergens=["peanut"],
+    )
+    assert req.budget is None
+
+    user = _make_user(801, city="Bengaluru")
+    user.name = "Suraj Test"
+    user.budget = None
+    resp_model = UserResponse.model_validate(user)
+    assert resp_model.name == "Suraj Test"
+    assert resp_model.city == "Bengaluru"
+    assert resp_model.budget is None
+
+    async def _override_user():
+        return user
+
+    async def _override_db():
+        yield _mock_db()
+
+    app.dependency_overrides[get_current_user] = _override_user
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r = await client.get("/api/me")
+            assert r.status_code == 200
+            assert r.json()["name"] == "Suraj Test"
+            assert r.json()["budget"] is None
+
+            p = await client.patch("/api/me", json={"budget": 750})
+            assert p.status_code == 200
+            assert p.json()["budget"] == 750
+    finally:
+        app.dependency_overrides.clear()
+
+    assert ProfileUpdateRequest(budget=750).budget == 750
+
+
+def test_menu_filtering_eggetarian_allergens_and_include_unsafe():
+    from app.models.restaurant import Dish
+    from app.services.restaurant_service import filter_menu_for_user
+
+    dishes = [
+        Dish(id="D1", restaurant_id="R1", name="Idli", veg_type="veg", jain_friendly=True, spice_level=1, allergens=[], price=150.0, prep_minutes=10, rating=4.5),
+        Dish(id="D2", restaurant_id="R1", name="Egg Dosa", veg_type="egg", jain_friendly=False, spice_level=2, allergens=["egg"], price=180.0, prep_minutes=12, rating=4.4),
+        Dish(id="D3", restaurant_id="R1", name="Chicken Biryani", veg_type="nonveg", jain_friendly=False, spice_level=4, allergens=[], price=280.0, prep_minutes=20, rating=4.7),
+        Dish(id="D4", restaurant_id="R1", name="Peanut Chutney Idli", veg_type="veg", jain_friendly=True, spice_level=1, allergens=["peanut"], price=140.0, prep_minutes=10, rating=4.1),
+    ]
+
+    # Eggetarian + peanut allergy: sees Idli and Egg Dosa only (NO meat, NO peanut).
+    safe = filter_menu_for_user(dishes, "eggetarian", ["peanuts"], include_unsafe=False)
+    safe_ids = [d.id for d, _ in safe]
+    assert safe_ids == ["D1", "D2"]
+    assert all(reason is None for _, reason in safe)
+
+    # include_unsafe=True: returns all 4, marks unsafe_reason on D3 and D4.
+    all_items = filter_menu_for_user(dishes, "eggetarian", ["peanuts"], include_unsafe=True)
+    by_id = {d.id: reason for d, reason in all_items}
+    assert set(by_id.keys()) == {"D1", "D2", "D3", "D4"}
+    assert by_id["D1"] is None
+    assert by_id["D2"] is None
+    assert by_id["D3"] is not None and "nonveg" in by_id["D3"].lower()
+    assert by_id["D4"] is not None and "peanut" in by_id["D4"].lower()
+
+
+@pytest.mark.asyncio
+async def test_cart_injected_into_system_prompt():
+    from app.models.cart import CartItem
+    from app.models.restaurant import Dish, Restaurant
+
+    user = _make_user(802, city="Bengaluru")
+    user.budget = 500
+    r1 = Restaurant(
+        id="R085",
+        name="Sweet Corner 85",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.98,
+        lng=77.57,
+        rating=4.6,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    d1 = Dish(
+        id="D0001",
+        restaurant_id="R085",
+        name="Masala Dosa",
+        veg_type="veg",
+        jain_friendly=False,
+        spice_level=2,
+        allergens=[],
+        price=200.0,
+        prep_minutes=12,
+        rating=4.5,
+    )
+    store = _FakeCartStore(dishes={"D0001": d1}, restaurants={"R085": r1})
+    store.add(CartItem(user_id=user.id, dish_id="D0001", restaurant_id="R085", quantity=1))
+
+    seen: list[list[Any]] = []
+    captured: dict[str, Any] = {}
+    fake_llm = _FakeLLM([AIMessage(content="Cart mein pehle se 1 Masala Dosa hai!")], seen_messages=seen)
+
+    await run_agent_turn(
+        db=store,
+        user=user,
+        user_token="tok-802",
+        message="Kya hai cart me?",
+        session_id="sess-cart-prompt",
+        mcp_url="http://127.0.0.1:8000/mcp",
+        llm=fake_llm,
+        mcp_client_factory=_make_mcp_factory(captured),
+    )
+
+    sys_prompt = str(seen[0][0].content)
+    assert "Sweet Corner 85" in sys_prompt
+    assert "1x Masala Dosa" in sys_prompt
+    assert "Cart total: Rs 200" in sys_prompt
+    assert "Budget left: Rs 300" in sys_prompt
+
+
+@pytest.mark.asyncio
+async def test_gemini_rate_limit_retries_once_then_hinglish(monkeypatch):
+    from app.services import agent_service
+
+    monkeypatch.setattr(agent_service, "RATE_LIMIT_BACKOFF_SECONDS", 0.0)
+
+    class _Fake429LLM:
+        def __init__(self):
+            self.attempts = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.attempts += 1
+            raise RuntimeError("429 RESOURCE_EXHAUSTED: quota exceeded")
+
+    fake_llm = _Fake429LLM()
+    captured: dict[str, Any] = {}
+    user = _make_user(803)
+
+    result = await run_agent_turn(
+        db=_mock_db(),
+        user=user,
+        user_token="tok-803",
+        message="hi",
+        session_id="sess-429",
+        mcp_url="http://127.0.0.1:8000/mcp",
+        llm=fake_llm,
+        mcp_client_factory=_make_mcp_factory(captured),
+    )
+
+    assert fake_llm.attempts == 2
+    assert result.reply == "Thodi der ruko, Genie ki limit lag gayi hai, 1 minute me dobara try karo."
+    assert "RuntimeError" not in result.reply
+
+
+@pytest.mark.asyncio
+async def test_search_restaurants_location_fields_in_service_and_sse():
+    from langchain_core.messages import AIMessageChunk
+
+    from app.models.restaurant import Restaurant
+    from app.services.agent_service import stream_agent_turn
+    from app.services.restaurant_service import compute_distance_km
+
+    rest = Restaurant(
+        id="R085",
+        name="Sweet Corner 85",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.98349,
+        lng=77.57642,
+        rating=4.6,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    dist_blr = compute_distance_km(rest, "Bengaluru")
+    assert dist_blr == 2.4
+    assert compute_distance_km(rest, None) is None
+
+    class _LocMCPClient(_FakeMCPClient):
+        async def call_tool(self, name: str, args: dict[str, Any]) -> _FakeCallResult:
+            if name == "search_restaurants":
+                return _FakeCallResult(
+                    [
+                        {
+                            "id": "R085",
+                            "name": "Sweet Corner 85",
+                            "city": "Bengaluru",
+                            "cuisine": "South Indian",
+                            "rating": 4.6,
+                            "lat": 12.98349,
+                            "lng": 77.57642,
+                            "distance_km": 2.4,
+                            "eta_minutes": 23,
+                            "price_band": 2,
+                            "is_open": True,
+                        }
+                    ]
+                )
+            return await super().call_tool(name, args)
+
+    captured: dict[str, Any] = {}
+
+    @asynccontextmanager
+    async def _loc_factory(token: str):
+        yield _LocMCPClient(token, captured)
+
+    fake_llm = _FakeStreamingLLM(
+        [
+            [
+                AIMessageChunk(
+                    content="",
+                    tool_calls=[
+                        {"name": "search_restaurants", "args": {"veg_only": True}, "id": "c_loc", "type": "tool_call"}
+                    ],
+                )
+            ],
+            [AIMessageChunk(content="Sweet Corner 85 Bengaluru me hai, 2.4 km door!")],
+        ]
+    )
+
+    events = [
+        ev
+        async for ev in stream_agent_turn(
+            db=_mock_db(),
+            user=_make_user(901),
+            user_token="tok-901",
+            message="veg",
+            session_id="sess-loc",
+            mcp_url="http://127.0.0.1:8000/mcp",
+            llm=fake_llm,
+            mcp_client_factory=_loc_factory,
+        )
+    ]
+
+    search_ev = next(e for e in events if e["type"] == "tool_result" and e["tool"] == "search_restaurants")
+    card = search_ev["data"][0]
+    assert card["lat"] == 12.98349
+    assert card["lng"] == 77.57642
+    assert card["city"] == "Bengaluru"
+    assert card["distance_km"] == 2.4
+    assert card["eta_minutes"] == 23
+
+
+def test_system_prompt_has_budget_asking_and_restaurant_first_rules():
+    from app.services.agent_service import GENIE_SYSTEM_PROMPT
+
+    assert "Kitne ke andar mangana hai? 300, 500, ya 1000?" in GENIE_SYSTEM_PROMPT
+    assert "Do NOT call get_menu in the same turn" in GENIE_SYSTEM_PROMPT
+    assert "save_budget" in GENIE_SYSTEM_PROMPT
+    assert "min_spice=2" in GENIE_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_get_menu_min_spice_and_profile_filtering():
+    from app.models.restaurant import Dish
+    from app.services.restaurant_service import filter_menu_for_user, get_menu
+
+    # Verify get_menu builds SQL with spice_level >= min_spice and query ILIKE
+    captured_sql: list[str] = []
+
+    class _CaptureSession:
+        async def execute(self, stmt):
+            captured_sql.append(str(stmt.compile()))
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+    await get_menu(_CaptureSession(), "R001", min_spice=2, query="dosa")
+    sql = captured_sql[0].lower()
+    assert "spice_level >=" in sql
+    assert "ilike" in sql or "lower(dishes.name) like lower(" in sql
+
+    # Verify profile filtering still excludes nonveg and peanut after spice filter
+    dishes = [
+        Dish(id="D1", restaurant_id="R1", name="Spicy Veg Curry", veg_type="veg", jain_friendly=False, spice_level=3, allergens=[], price=220.0, prep_minutes=15, rating=4.5),
+        Dish(id="D2", restaurant_id="R1", name="Spicy Chicken Curry", veg_type="nonveg", jain_friendly=False, spice_level=4, allergens=[], price=280.0, prep_minutes=20, rating=4.7),
+        Dish(id="D3", restaurant_id="R1", name="Spicy Peanut Chaat", veg_type="veg", jain_friendly=True, spice_level=3, allergens=["peanut"], price=160.0, prep_minutes=10, rating=4.2),
+    ]
+    spicy_safe = filter_menu_for_user(dishes, "eggetarian", ["peanut"], include_unsafe=False)
+    assert [d.id for d, _ in spicy_safe] == ["D1"]
+
+
+def test_south_indian_veg_only_budget_filter_dedupe_and_sort():
+    from app.models.restaurant import Dish
+    from app.services.restaurant_service import prepare_menu_for_user
+
+    dishes = [
+        Dish(id="D1", restaurant_id="R1", name="Masala Dosa (Regular)", veg_type="veg", jain_friendly=False, spice_level=2, allergens=[], price=220.0, prep_minutes=12, rating=4.1),
+        Dish(id="D2", restaurant_id="R1", name="Masala Dosa (Regular)", veg_type="veg", jain_friendly=False, spice_level=2, allergens=[], price=220.0, prep_minutes=12, rating=4.7),
+        Dish(id="D3", restaurant_id="R1", name="Masala Dosa (Large)", veg_type="veg", jain_friendly=False, spice_level=2, allergens=[], price=350.0, prep_minutes=15, rating=4.9),
+        Dish(id="D4", restaurant_id="R1", name="Idli Sambar", veg_type="veg", jain_friendly=True, spice_level=1, allergens=[], price=180.0, prep_minutes=10, rating=4.4),
+        Dish(id="D5", restaurant_id="R1", name="Chettinad Chicken", veg_type="nonveg", jain_friendly=False, spice_level=4, allergens=[], price=280.0, prep_minutes=18, rating=4.8),
+    ]
+
+    # Simulate South Indian craving with veg_only=True applied even for a nonveg user
+    veg_dishes = [d for d in dishes if d.veg_type == "veg"]
+
+    # Default (budget=300, include_over_budget=False): hides D3 (350), dedupes Regular keeping 4.7, sorts rating desc
+    normal = prepare_menu_for_user(veg_dishes, "nonveg", [], user_budget=300, include_over_budget=False)
+    assert [d.id for d, _, _ in normal] == ["D2", "D4"]
+    assert all(not over for _, _, over in normal)
+    assert all("chicken" not in d.name.lower() for d, _, _ in normal)
+
+    # Full menu (include_over_budget=True): includes D3 marked over_budget=True and sorted LAST
+    full = prepare_menu_for_user(veg_dishes, "nonveg", [], user_budget=300, include_over_budget=True)
+    assert [d.id for d, _, _ in full] == ["D2", "D4", "D3"]
+    assert full[0][2] is False
+    assert full[1][2] is False
+    assert full[2][2] is True
+
+
+@pytest.mark.asyncio
+async def test_order_code_format_track_and_cancel_by_code():
+    import re
+    from datetime import datetime, timezone
+
+    from app.models.order import Order
+    from app.models.restaurant import Restaurant
+    from app.services import order_service
+    from app.services.agent_service import GENIE_SYSTEM_PROMPT
+
+    code = order_service.generate_order_code()
+    assert re.fullmatch(r"TG-[A-Z0-9]{6}", code)
+    assert "order_code" in GENIE_SYSTEM_PROMPT
+    assert "veg_only=true" in GENIE_SYSTEM_PROMPT
+
+    user = _make_user(950)
+    order = Order(
+        id=42,
+        order_code="TG-AB12CD",
+        user_id=user.id,
+        restaurant_id="R085",
+        status="PLACED",
+        total=280,
+        eta_minutes=25,
+        placed_at=datetime.now(timezone.utc),
+    )
+    rest = Restaurant(
+        id="R085",
+        name="Sweet Corner 85",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.98,
+        lng=77.57,
+        rating=4.6,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+
+    class _FakeOrderDB:
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "FROM order_items" in sql:
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+            if "order_code" in sql:
+                return SimpleNamespace(scalar_one_or_none=lambda: order)
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+        async def get(self, model, pk):
+            if getattr(model, "__name__", "") == "Restaurant":
+                return rest
+            if getattr(model, "__name__", "") == "Order" and pk == 42:
+                return order
+            return None
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    db = _FakeOrderDB()
+
+    tracked = await order_service.get_order(db, user, "TG-AB12CD")
+    assert tracked.order_code == "TG-AB12CD"
+    assert tracked.id == 42
+    assert tracked.status == "PLACED"
+
+    cancelled = await order_service.cancel_order(db, user, "tg-ab12cd")
+    assert cancelled.order_code == "TG-AB12CD"
+    assert cancelled.status == "CANCELLED"
+
+
+@pytest.mark.asyncio
+async def test_startup_migration_idempotent_and_backfills_order_code(monkeypatch):
+    import re
+    from datetime import datetime, timezone
+
+    from app import migrations
+    from app.models.order import Order
+
+    executed_sql: list[str] = []
+    orders_in_db = [
+        Order(
+            id=1,
+            order_code=None,
+            user_id=1,
+            restaurant_id="R001",
+            status="PLACED",
+            total=200,
+            eta_minutes=25,
+            placed_at=datetime.now(timezone.utc),
+        ),
+        Order(
+            id=2,
+            order_code="TG-EXIST1",
+            user_id=1,
+            restaurant_id="R001",
+            status="PLACED",
+            total=300,
+            eta_minutes=30,
+            placed_at=datetime.now(timezone.utc),
+        ),
+    ]
+
+    class _FakeConn:
+        async def run_sync(self, fn):
+            pass
+
+        async def execute(self, stmt):
+            sql = str(stmt)
+            executed_sql.append(sql)
+            if "information_schema.columns" in sql:
+                return SimpleNamespace(first=lambda: (1,))
+            return SimpleNamespace(first=lambda: None, all=lambda: [])
+
+    class _FakeBeginCtx:
+        async def __aenter__(self):
+            return _FakeConn()
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeEngine:
+        dialect = SimpleNamespace(name="postgresql")
+
+        def begin(self):
+            return _FakeBeginCtx()
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "order_code IS NOT NULL" in sql:
+                vals = [o.order_code for o in orders_in_db if o.order_code is not None]
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: vals))
+            if "order_code IS NULL" in sql:
+                vals = [o for o in orders_in_db if o.order_code is None]
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: vals))
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        async def commit(self):
+            pass
+
+    monkeypatch.setattr(migrations, "async_sessionmaker", lambda **kwargs: _FakeSession)
+
+    eng = _FakeEngine()
+    # Run #1: adds column, index, drops NOT NULL on budget, backfills order #1
+    res1 = await migrations.run_startup_migrations(eng)
+    assert res1["dialect"] == "postgresql"
+    assert res1["budget_nullable_checked"] is True
+    assert res1["backfilled_orders"] == 1
+    assert orders_in_db[0].order_code is not None
+    assert re.fullmatch(r"TG-[A-Z0-9]{6}", orders_in_db[0].order_code)
+    assert orders_in_db[1].order_code == "TG-EXIST1"
+
+    joined = "\n".join(executed_sql)
+    assert "ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_code VARCHAR(16)" in joined
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS ix_orders_order_code" in joined
+    assert "ALTER TABLE users ALTER COLUMN budget DROP NOT NULL" in joined
+
+    # Run #2: idempotent — no error, 0 backfilled
+    first_code = orders_in_db[0].order_code
+    res2 = await migrations.run_startup_migrations(eng)
+    assert res2["backfilled_orders"] == 0
+    assert orders_in_db[0].order_code == first_code
+
+    # SQLite dialect guard skips ALTER COLUMN ... DROP NOT NULL
+    sqlite_sql: list[str] = []
+
+    class _FakeSqliteConn:
+        async def run_sync(self, fn):
+            pass
+
+        async def execute(self, stmt):
+            sql = str(stmt)
+            sqlite_sql.append(sql)
+            if "PRAGMA table_info(orders)" in sql:
+                return SimpleNamespace(all=lambda: [(0, "id", "INTEGER", 1, None, 1)])
+            return SimpleNamespace(all=lambda: [])
+
+    class _FakeSqliteBegin:
+        async def __aenter__(self):
+            return _FakeSqliteConn()
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeSqliteEngine:
+        dialect = SimpleNamespace(name="sqlite")
+
+        def begin(self):
+            return _FakeSqliteBegin()
+
+    res_sqlite = await migrations.run_startup_migrations(_FakeSqliteEngine())
+    assert res_sqlite["dialect"] == "sqlite"
+    assert res_sqlite["budget_nullable_checked"] is False
+    assert all("DROP NOT NULL" not in s for s in sqlite_sql)
+
+
+@pytest.mark.asyncio
+async def test_startup_migration_skips_budget_alter_when_column_missing(monkeypatch):
+    from app import migrations
+
+    executed_sql: list[str] = []
+
+    class _FakeConn:
+        async def run_sync(self, fn):
+            pass
+
+        async def execute(self, stmt):
+            sql = str(stmt)
+            executed_sql.append(sql)
+            return SimpleNamespace(first=lambda: None, all=lambda: [])
+
+    class _FakeBeginCtx:
+        async def __aenter__(self):
+            return _FakeConn()
+
+        async def __aexit__(self, *args):
+            return False
+
+    class _FakeEngine:
+        dialect = SimpleNamespace(name="postgresql")
+
+        def begin(self):
+            return _FakeBeginCtx()
+
+    class _FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def execute(self, stmt):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        async def commit(self):
+            pass
+
+    monkeypatch.setattr(migrations, "async_sessionmaker", lambda **kwargs: _FakeSession)
+
+    res = await migrations.run_startup_migrations(_FakeEngine())
+    assert res["budget_nullable_checked"] is False
+    assert all("DROP NOT NULL" not in s for s in executed_sql)
+
+
+
+
+
+
+
+
 

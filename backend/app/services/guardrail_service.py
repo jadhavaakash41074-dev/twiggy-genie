@@ -126,3 +126,23 @@ def check_budget(
                 f"explicit confirmation"
             ),
         )
+
+
+def get_dish_unsafe_reason(
+    user_diet: str | None,
+    user_allergens: Sequence[str] | None,
+    dish_veg_type: str,
+    dish_jain_friendly: bool,
+    dish_allergens: Sequence[str] | None,
+) -> str | None:
+    """Return combined human-readable violation reasons, or None if dish is safe."""
+    reasons: list[str] = []
+    try:
+        check_diet(user_diet, dish_veg_type, dish_jain_friendly)
+    except HTTPException as exc:
+        reasons.append(str(exc.detail))
+    try:
+        check_allergens(user_allergens, dish_allergens)
+    except HTTPException as exc:
+        reasons.append(str(exc.detail))
+    return "; ".join(reasons) if reasons else None

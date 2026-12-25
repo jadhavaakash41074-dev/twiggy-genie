@@ -1,12 +1,13 @@
 import hashlib
 import math
+import secrets
 import uuid
 from collections import defaultdict
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.cart import CartItem
@@ -26,11 +27,44 @@ from app.services.restaurant_service import (
     CITY_CENTERS,
     DEFAULT_TRAVEL_MINUTES,
     MAX_TRAVEL_MINUTES,
+    compute_distance_km,
     haversine_km,
 )
 
 CONFIRMATION_TTL_MINUTES = 5
 HIGH_VALUE_THRESHOLD = 2000
+_ORDER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def generate_order_code() -> str:
+    suffix = "".join(secrets.choice(_ORDER_CODE_ALPHABET) for _ in range(6))
+    return f"TG-{suffix}"
+
+
+async def _allocate_unique_order_code(session: AsyncSession) -> str:
+    for _ in range(10):
+        candidate = generate_order_code()
+        existing = await session.scalar(
+            select(Order.id).where(Order.order_code == candidate)
+        )
+        if existing is None:
+            return candidate
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail="Could not generate unique order code",
+    )
+
+
+async def _resolve_order(session: AsyncSession, order_ref: int | str) -> Order | None:
+    if isinstance(order_ref, int):
+        return await session.get(Order, order_ref)
+    cleaned = str(order_ref).strip()
+    if not cleaned:
+        return None
+    if cleaned.isdigit():
+        return await session.get(Order, int(cleaned))
+    stmt = select(Order).where(func.upper(Order.order_code) == cleaned.upper())
+    return (await session.execute(stmt)).scalar_one_or_none()
 
 
 def compute_cart_hash(
@@ -192,6 +226,8 @@ async def preview_order(
         confirmation_id=confirmation.id,
         restaurant_id=restaurant.id,
         restaurant_name=restaurant.name,
+        restaurant_city=restaurant.city,
+        distance_km=compute_distance_km(restaurant, user.city),
         items=item_outs,
         total=total,
         eta_minutes=eta_minutes,
@@ -272,7 +308,9 @@ async def place_order(
 
     eta_minutes = compute_order_eta(restaurant, user.city, dishes)
 
+    order_code = await _allocate_unique_order_code(session)
     order = Order(
+        order_code=order_code,
         user_id=user.id,
         restaurant_id=restaurant.id,
         status="PLACED",
@@ -305,6 +343,7 @@ async def place_order(
 
     return OrderOut(
         id=order.id,
+        order_code=order.order_code or f"TG-{order.id:06d}",
         restaurant_id=order.restaurant_id,
         restaurant_name=restaurant.name,
         status=order.status,
@@ -332,6 +371,7 @@ async def _build_order_out(
     ).scalars().all()
     return OrderOut(
         id=order.id,
+        order_code=order.order_code or f"TG-{order.id:06d}",
         restaurant_id=order.restaurant_id,
         restaurant_name=restaurant_name,
         status=order.status,
@@ -347,9 +387,9 @@ async def _build_order_out(
 async def get_order(
     session: AsyncSession,
     user: User,
-    order_id: int,
+    order_id: int | str,
 ) -> OrderOut:
-    order = await session.get(Order, order_id)
+    order = await _resolve_order(session, order_id)
     if order is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -415,6 +455,7 @@ async def list_orders(session: AsyncSession, user: User) -> list[OrderOut]:
     return [
         OrderOut(
             id=o.id,
+            order_code=o.order_code or f"TG-{o.id:06d}",
             restaurant_id=o.restaurant_id,
             restaurant_name=rest_names.get(o.restaurant_id, o.restaurant_id),
             status=o.status,
@@ -432,9 +473,9 @@ async def list_orders(session: AsyncSession, user: User) -> list[OrderOut]:
 async def cancel_order(
     session: AsyncSession,
     user: User,
-    order_id: int,
+    order_id: int | str,
 ) -> OrderOut:
-    order = await session.get(Order, order_id)
+    order = await _resolve_order(session, order_id)
     if order is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

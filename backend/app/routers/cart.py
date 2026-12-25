@@ -4,8 +4,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.models.user import User
 from app.routers.auth import get_current_user
-from app.schemas.commerce import CartAddRequest, CartOut
-from app.services.cart_service import add_to_cart, clear_cart, view_cart
+from app.schemas.commerce import CartAddRequest, CartOut, CartSetQuantityRequest
+from app.services.cart_service import (
+    add_to_cart,
+    clear_cart,
+    set_cart_quantity,
+    view_cart,
+)
 
 router = APIRouter(prefix="/api", tags=["cart"])
 
@@ -18,6 +23,16 @@ async def add_item_to_cart(
 ) -> CartOut:
     await add_to_cart(db, current_user, payload.dish_id, payload.quantity)
     return await view_cart(db, current_user.id)
+
+
+@router.patch("/cart/items/{dish_id}", response_model=CartOut)
+async def update_cart_item_quantity(
+    dish_id: str,
+    payload: CartSetQuantityRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> CartOut:
+    return await set_cart_quantity(db, current_user, dish_id, payload.quantity)
 
 
 @router.get("/cart", response_model=CartOut)
