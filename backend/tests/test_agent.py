@@ -1313,7 +1313,9 @@ async def test_cart_injected_into_system_prompt():
 async def test_gemini_rate_limit_retries_once_then_hinglish(monkeypatch):
     from app.services import agent_service
 
+    agent_service.reset_primary_exhausted()
     monkeypatch.setattr(agent_service, "RATE_LIMIT_BACKOFF_SECONDS", 0.0)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
 
     class _Fake429LLM:
         def __init__(self):
@@ -1342,8 +1344,9 @@ async def test_gemini_rate_limit_retries_once_then_hinglish(monkeypatch):
     )
 
     assert fake_llm.attempts == 2
-    assert result.reply == "Genie is a bit busy right now. Please try again in a minute."
+    assert result.reply == "I am getting too many requests right now. Please try again in a minute."
     assert "RuntimeError" not in result.reply
+    agent_service.reset_primary_exhausted()
 
 
 @pytest.mark.asyncio
@@ -1443,6 +1446,13 @@ def test_system_prompt_has_budget_asking_and_restaurant_first_rules():
     assert "Default to clear, natural, professional English" in GENIE_SYSTEM_PROMPT
     assert "Hinglish" in GENIE_SYSTEM_PROMPT
     assert "NEVER use Devanagari script" in GENIE_SYSTEM_PROMPT
+    assert "kept soy items out" in GENIE_SYSTEM_PROMPT
+    assert "AT MOST 2 search attempts" in GENIE_SYSTEM_PROMPT
+    assert "above your Rs 500 budget" in GENIE_SYSTEM_PROMPT
+    assert "Never name a restaurant or dish unless it came from a tool result" in GENIE_SYSTEM_PROMPT
+    assert "your first action is a tool call" in GENIE_SYSTEM_PROMPT
+    assert "do not guess the new quantity" in GENIE_SYSTEM_PROMPT
+    assert "Never fill the gap with made-up names" in GENIE_SYSTEM_PROMPT
     assert "Do NOT call get_menu in the same turn" in GENIE_SYSTEM_PROMPT
     assert "save_budget" in GENIE_SYSTEM_PROMPT
     assert "min_spice=2" in GENIE_SYSTEM_PROMPT
@@ -1884,7 +1894,7 @@ def test_system_prompt_has_dish_first_and_no_loop_rules():
     assert "dish-first rule" in lower
     assert "no-loop rule" in lower
     assert "at most once" in lower
-    assert "never loop 3-4 empty searches" in lower
+    assert "3-4 empty searches" in lower
 
 
 @pytest.mark.asyncio
@@ -2387,6 +2397,121 @@ async def test_stream_done_event_includes_spoken():
     assert 0 < len(done_ev["spoken"]) <= 200
     assert "Chaat Hub 1" in done_ev["spoken"]
     assert done_ev["spoken"].endswith("?")
+
+
+@pytest.mark.asyncio
+async def test_gemini_primary_429_falls_back_and_sets_cooldown(monkeypatch):
+    from app.config import Settings
+    from app.services import agent_service
+
+    assert Settings.model_fields["GEMINI_FALLBACK_MODEL"].default == "gemini-3.1-flash-lite"
+
+    agent_service.reset_primary_exhausted()
+    monkeypatch.setattr(agent_service, "RATE_LIMIT_BACKOFF_SECONDS", 0.0)
+
+    class _Primary429LLM:
+        def __init__(self):
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            raise RuntimeError("429 RESOURCE_EXHAUSTED: daily quota reached")
+
+    class _FallbackOKLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            return AIMessage(content="Served by fallback model!")
+
+    primary = _Primary429LLM()
+    fallback = _FallbackOKLLM()
+    captured: dict[str, Any] = {}
+
+    try:
+        result = await run_agent_turn(
+            db=_mock_db(),
+            user=_make_user(880),
+            user_token="tok-880",
+            message="hello",
+            session_id="sess-fb-1",
+            mcp_url="http://127.0.0.1:8000/mcp",
+            llm=primary,
+            fallback_llm=fallback,
+            mcp_client_factory=_make_mcp_factory(captured),
+        )
+        assert result.reply == "Served by fallback model!"
+        assert primary.calls == 1
+        assert fallback.calls == 1
+        assert agent_service.is_primary_exhausted() is True
+        assert agent_service.get_active_model_info() == ("gemini-3.1-flash-lite", "fallback")
+    finally:
+        agent_service.reset_primary_exhausted()
+
+
+@pytest.mark.asyncio
+async def test_gemini_both_429_returns_friendly_message_non_stream_and_stream(monkeypatch):
+    from app.services import agent_service
+
+    agent_service.reset_primary_exhausted()
+    monkeypatch.setattr(agent_service, "RATE_LIMIT_BACKOFF_SECONDS", 0.0)
+
+    class _Always429:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            raise RuntimeError("429 RESOURCE_EXHAUSTED")
+
+        async def astream(self, messages):
+            raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            yield  # pragma: no cover
+
+    captured: dict[str, Any] = {}
+    try:
+        # Non-streaming
+        res = await run_agent_turn(
+            db=_mock_db(),
+            user=_make_user(881),
+            user_token="tok-881",
+            message="hi",
+            session_id="sess-both-429-1",
+            mcp_url="http://127.0.0.1:8000/mcp",
+            llm=_Always429(),
+            fallback_llm=_Always429(),
+            mcp_client_factory=_make_mcp_factory(captured),
+        )
+        assert res.reply == "I am getting too many requests right now. Please try again in a minute."
+
+        # Streaming (reset flag so primary -> fallback both tested on stream too)
+        agent_service.reset_primary_exhausted()
+        events = [
+            ev
+            async for ev in agent_service.stream_agent_turn(
+                db=_mock_db(),
+                user=_make_user(882),
+                user_token="tok-882",
+                message="hi",
+                session_id="sess-both-429-2",
+                mcp_url="http://127.0.0.1:8000/mcp",
+                llm=_Always429(),
+                fallback_llm=_Always429(),
+                mcp_client_factory=_make_mcp_factory(captured),
+            )
+        ]
+        done_ev = events[-1]
+        assert done_ev["type"] == "done"
+        assert done_ev["reply"] == "I am getting too many requests right now. Please try again in a minute."
+        assert agent_service.is_primary_exhausted() is True
+    finally:
+        agent_service.reset_primary_exhausted()
 
 
 

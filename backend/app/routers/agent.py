@@ -13,6 +13,7 @@ from app.routers.auth import get_current_user, security
 from app.schemas.agent import AgentChatRequest, AgentChatResponse
 from app.services.agent_service import (
     build_llm,
+    get_active_model_info,
     resolve_mcp_url,
     run_agent_turn,
     stream_agent_turn,
@@ -69,7 +70,8 @@ async def agent_chat_stream(
         )
 
     # Validate GEMINI_API_KEY before opening the SSE stream so missing key returns 503.
-    llm = build_llm()
+    active_model, _ = get_active_model_info()
+    llm = build_llm(active_model)
 
     session_id = (
         payload.session_id.strip()
