@@ -35,7 +35,11 @@ from app.schemas.auth import (
 )
 from app.services import cart_service, order_service, restaurant_service, weather_service
 from app.services.auth_service import update_user_profile
-from app.services.guardrail_service import normalize_allergen, normalize_diet
+from app.services.guardrail_service import (
+    get_dish_unsafe_reason,
+    normalize_allergen,
+    normalize_diet,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2216,19 +2220,35 @@ def _make_search_dishes_tool(
                     from app.models.restaurant import Dish as _DishModel, Restaurant as _RestModel
 
                     async with _use_db(db) as session:
-                        name_rows = (
+                        cand_rows = (
                             await session.execute(
-                                _sa_select(_DishModel.name)
+                                _sa_select(
+                                    _DishModel.name,
+                                    _DishModel.veg_type,
+                                    _DishModel.jain_friendly,
+                                    _DishModel.allergens,
+                                )
                                 .join(_RestModel, _DishModel.restaurant_id == _RestModel.id)
                                 .where(
                                     _RestModel.is_open.is_(True),
                                     _RestModel.city.ilike(user.city.strip()),
                                 )
-                                .distinct()
                                 .limit(500)
                             )
-                        ).scalars().all()
-                    did_you_mean = restaurant_service.fuzzy_suggest(query, list(name_rows), cutoff=0.55, max_results=3)
+                        ).all()
+                    safe_names = [
+                        row[0]
+                        for row in cand_rows
+                        if get_dish_unsafe_reason(
+                            user.diet,
+                            user.allergens,
+                            row[1],
+                            row[2],
+                            row[3] or [],
+                        )
+                        is None
+                    ]
+                    did_you_mean = restaurant_service.fuzzy_suggest(query, safe_names, cutoff=0.55, max_results=3)
                     if did_you_mean:
                         hint_msg = (
                             f"Single close match '{did_you_mean[0]}'. You may search it and mention its exact name so the user can confirm."

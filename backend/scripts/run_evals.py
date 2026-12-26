@@ -575,6 +575,7 @@ async def _run_single_turn(
                     session_id=session_id,
                     mcp_url=mcp_url,
                     usage_collector=usage_collector,
+                    enforce_session_gates=False,
                 )
             except Exception as exc:
                 if _is_rate_limit_error(exc) and attempt == 0:

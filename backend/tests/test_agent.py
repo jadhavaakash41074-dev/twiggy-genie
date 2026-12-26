@@ -5669,6 +5669,48 @@ def test_phase44_mobile_order_code_pin_spoken_digit_by_digit():
     assert "Write mobile numbers as plain digits" in ag.GENIE_SYSTEM_PROMPT
 
 
+@pytest.mark.asyncio
+async def test_search_dishes_did_you_mean_filters_unsafe_dishes():
+    import json
+
+    from app.services import agent_service as ag
+
+    user = User(
+        id=995,
+        email="shellfish@example.com",
+        hashed_password="h",
+        name="Suraj",
+        city="Chennai",
+        diet="nonveg",
+        allergens=["shellfish"],
+        budget=500,
+    )
+
+    class _FuzzyDB:
+        def __init__(self):
+            self.calls = 0
+
+        async def execute(self, stmt):
+            self.calls += 1
+            if self.calls == 1:
+                # Main search_dishes returns 0 safe matches
+                return SimpleNamespace(all=lambda: [])
+            # Candidate rows for did_you_mean include unsafe Prawn Curry & safe Paneer Curry
+            return SimpleNamespace(
+                all=lambda: [
+                    ("Prawn Curry", "nonveg", False, ["shellfish"]),
+                    ("Prawn Curry (Large)", "nonveg", False, ["shellfish"]),
+                    ("Paneer Curry", "veg", True, []),
+                ]
+            )
+
+    tool = ag._make_search_dishes_tool(_FuzzyDB(), user, [], [])
+    res = json.loads(await tool.ainvoke({"query": "prawn curry"}))
+    # Unsafe shellfish dishes must NEVER appear in did_you_mean
+    suggested = res.get("did_you_mean", []) if isinstance(res, dict) else []
+    assert all("prawn" not in s.lower() for s in suggested)
+
+
 
 
 
