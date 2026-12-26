@@ -36,6 +36,11 @@ CONFIRMATION_TTL_MINUTES = 5
 HIGH_VALUE_THRESHOLD = 2000
 MAX_SIMULATED_DELIVERY_SECONDS = 300  # 5 min demo cap for lifecycle simulation
 _ORDER_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+_pending_high_value_previews: dict[tuple[int, str], float] = {}
+
+
+def clear_high_value_previews() -> None:
+    _pending_high_value_previews.clear()
 
 ORDER_STATUS_LABELS = {
     "PLACED": "Order placed",
@@ -276,10 +281,55 @@ async def preview_order(
         user,
         rows,
     )
-    check_budget(total, user.budget, confirm_high_value=confirm_high_value)
+    # Enforce budget limit first (still hard-blocks orders over user budget).
+    check_budget(total, user.budget, confirm_high_value=True)
 
     eta_minutes = compute_order_eta(restaurant, user.city, dishes)
     now = datetime.now(timezone.utc)
+    now_mono = now.timestamp()
+
+    # Two-step high-value (> Rs 2000) server gate:
+    # First preview call ALWAYS returns RECONFIRM_REQUIRED with NO confirmation_id,
+    # even if confirm_high_value=True was sent prematurely.
+    if total > HIGH_VALUE_THRESHOLD:
+        hv_key = (user.id, cart_hash)
+        seen_ts = _pending_high_value_previews.get(hv_key)
+        is_fresh_seen = (
+            seen_ts is not None
+            and (now_mono - seen_ts) <= CONFIRMATION_TTL_MINUTES * 60
+        )
+        if not is_fresh_seen or not confirm_high_value:
+            _pending_high_value_previews[hv_key] = now_mono
+            if len(_pending_high_value_previews) > 2000:
+                oldest = min(_pending_high_value_previews, key=_pending_high_value_previews.get)
+                _pending_high_value_previews.pop(oldest, None)
+            return PreviewResponse(
+                status="RECONFIRM_REQUIRED",
+                message=(
+                    f"Order total Rs {total} is above Rs {HIGH_VALUE_THRESHOLD}. "
+                    "Please review the bill and confirm again by calling "
+                    "preview_order(confirm_high_value=true)."
+                ),
+                confirmation_id=None,
+                restaurant_id=restaurant.id,
+                restaurant_name=restaurant.name,
+                restaurant_city=restaurant.city,
+                distance_km=compute_distance_km(restaurant, user.city),
+                items=item_outs,
+                total=total,
+                eta_minutes=eta_minutes,
+                delivery_name=delivery_name,
+                delivery_address=user.address,
+                delivery_mobile=user.mobile,
+                payment_method=pm,
+                name_missing=False,
+                address_missing=not (user.address and user.address.strip()),
+                mobile_missing=not (user.mobile and user.mobile.strip()),
+                expires_at=None,
+                requires_high_value_confirmation=True,
+            )
+        _pending_high_value_previews.pop(hv_key, None)
+
     expires_at = now + timedelta(minutes=CONFIRMATION_TTL_MINUTES)
 
     confirmation = OrderConfirmation(
@@ -295,6 +345,8 @@ async def preview_order(
     await session.refresh(confirmation)
 
     return PreviewResponse(
+        status="READY",
+        message=None,
         confirmation_id=confirmation.id,
         restaurant_id=restaurant.id,
         restaurant_name=restaurant.name,

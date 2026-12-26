@@ -27,14 +27,14 @@ Built with **FastAPI**, **PostgreSQL (Supabase)**, **FastMCP** (remote Streamabl
 
 | Tool | Purpose |
 |---|---|
-| `search_restaurants` | Search open restaurants in the user's city (optional cuisine, veg, max price, rating, query filters) with distance-based ETA. |
-| `get_menu` | Fetch a restaurant's menu filtered by the user's diet, allergens, and optional spice/veg/budget/query filters. |
-| `add_to_cart` | Add a dish to the cart after enforcing open-restaurant, diet, allergen, city, and single-restaurant checks. |
+| `search_restaurants` | Search open restaurants in the user's city (sorted nearest first, no raw description text) with distance-based ETA and rating. |
+| `get_menu` | Fetch a restaurant's menu filtered by the user's diet, allergens (with synonyms), and optional spice/veg/budget/query filters. |
+| `add_to_cart` | Add/increment (`quantity >= 1`), remove (`quantity=0`), or switch restaurants (`replace_cart=true`) with full guardrail checks. |
 | `view_cart` | Return the current cart items, restaurant info, and server-computed integer rupee total. |
-| `preview_order` | Re-validate all guardrails and delivery name, then issue a 5-minute single-use `confirmation_id`. |
+| `preview_order` | Re-validate all guardrails and delivery name; above ₹2,000 enforces two-step `RECONFIRM_REQUIRED` before issuing a 5-minute single-use `confirmation_id`. |
 | `place_order` | Atomically verify confirmation ID, guardrails, budget, and delivery name; create the order (`PLACED`) and clear the cart. |
-| `track_order` | Return live simulated order status (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`), ETA, and items by `order_code` or numeric id. |
-| `cancel_order` | Cancel an order by `order_code` or numeric id (allowed only while `PLACED` or `ACCEPTED`). |
+| `track_order` | Return live simulated order status (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`), payment method, ETA, and items by `order_code` or numeric id. |
+| `cancel_order` | Cancel an order by `order_code` or numeric id (allowed in `PLACED`, `ACCEPTED`, and `PREPARING`; returns `CANCEL_NOT_ALLOWED` once `OUT_FOR_DELIVERY`/`DELIVERED`). |
 
 *(Helper actions used only by the web agent — `save_city`, `save_contact_details`, `save_budget`, `set_cart_quantity`, `clear_cart`, `search_dishes`, `get_weather_suggestion` — are internal tools and are **not** exposed on `/mcp`.)*
 
@@ -62,6 +62,7 @@ Seeded from the Twiggy Genie v1 dataset (`backend/app/seed/data/twiggy_genie_v1/
 - **3,000 dishes** (`25` per restaurant; IDs `D0001`–`D3000`)
 - **6 cities:** Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune
 - **40 eval intents** in `intents.json`
+- **Fresh-clone seed:** `python backend/scripts/download_dataset.py` then `cd backend && .\.venv\Scripts\python.exe -m app.seed.load_dataset` *(supports `--url` or `DATASET_URL` override)*
 
 ## MCP Connection
 

@@ -21,7 +21,15 @@ async def add_item_to_cart(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> CartOut:
-    await add_to_cart(db, current_user, payload.dish_id, payload.quantity)
+    if payload.quantity == 0:
+        return await set_cart_quantity(db, current_user, payload.dish_id, 0)
+    await add_to_cart(
+        db,
+        current_user,
+        payload.dish_id,
+        payload.quantity,
+        replace_cart=payload.replace_cart,
+    )
     return await view_cart(db, current_user.id)
 
 

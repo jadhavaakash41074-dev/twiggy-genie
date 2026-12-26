@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.models.user import User
 from app.schemas.auth import ProfileUpdateRequest, SignupRequest
-from app.services.guardrail_service import normalize_diet
+from app.services.guardrail_service import normalize_allergen_list, normalize_diet, validate_diet_input
 
 ALGORITHM = "HS256"
 DEFAULT_EXPIRE_HOURS = 24
@@ -70,13 +70,19 @@ async def get_user_by_id(session: AsyncSession, user_id: int) -> User | None:
 
 async def create_user(session: AsyncSession, data: SignupRequest) -> User:
     hashed = await asyncio.to_thread(hash_password, data.password)
+    try:
+        validate_diet_input(data.diet)
+    except ValueError as exc:
+        from fastapi import HTTPException, status
+
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
     user = User(
         email=_normalize_email(data.email),
         hashed_password=hashed,
         name=data.name.strip(),
         city=data.city,
         diet=normalize_diet(data.diet),
-        allergens=list(data.allergens) if data.allergens is not None else [],
+        allergens=normalize_allergen_list(data.allergens),
         budget=data.budget,
         address=data.address,
         mobile=data.mobile,
@@ -98,11 +104,15 @@ async def update_user_profile(
     if "city" in updates:
         user.city = updates["city"]
     if "diet" in updates:
+        try:
+            validate_diet_input(updates["diet"])
+        except ValueError as exc:
+            from fastapi import HTTPException, status
+
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
         user.diet = normalize_diet(updates["diet"])
     if "allergens" in updates:
-        user.allergens = (
-            list(updates["allergens"]) if updates["allergens"] is not None else []
-        )
+        user.allergens = normalize_allergen_list(updates["allergens"])
     if "budget" in updates:
         user.budget = updates["budget"]
     if "address" in updates:

@@ -2838,9 +2838,9 @@ def test_format_payload_for_llm_trims_restaurants_menu_and_dishes():
     trimmed_r = _format_payload_for_llm("search_restaurants", restaurants)
     assert len(trimmed_r) == 5
     assert set(trimmed_r[0].keys()) == {
-        "id", "name", "cuisine", "rating", "eta_minutes", "distance_km", "city", "description"
+        "id", "name", "cuisine", "rating", "eta_minutes", "distance_km", "city"
     }
-    assert len(trimmed_r[0]["description"]) <= 100
+    assert "description" not in trimmed_r[0]
 
     dishes = [
         {
@@ -3135,14 +3135,26 @@ async def test_high_value_order_requires_confirm_high_value():
 
     db = _HVDB()
 
-    # Without confirm_high_value -> blocked with 400
-    with pytest.raises(HTTPException) as exc_info:
-        await order_service.preview_order(db, user, confirm_high_value=False)
-    assert exc_info.value.status_code == 400
-    assert "2000" in str(exc_info.value.detail)
+    order_service.clear_high_value_previews()
 
-    # With confirm_high_value=True -> preview succeeds, returns confirmation_id, then place_order succeeds
+    # First preview (> Rs 2000) ALWAYS returns RECONFIRM_REQUIRED with NO confirmation_id,
+    # even if confirm_high_value=True was sent on the first call.
+    first_preview = await order_service.preview_order(db, user, confirm_high_value=True)
+    assert first_preview.status == "RECONFIRM_REQUIRED"
+    assert first_preview.confirmation_id is None
+    assert first_preview.total == 2454
+    assert first_preview.requires_high_value_confirmation is True
+    assert saved_confs == {}
+
+    # Second preview WITHOUT confirm_high_value still returns RECONFIRM_REQUIRED
+    still_blocked = await order_service.preview_order(db, user, confirm_high_value=False)
+    assert still_blocked.status == "RECONFIRM_REQUIRED"
+    assert still_blocked.confirmation_id is None
+
+    # Second preview WITH confirm_high_value=True -> issues confirmation_id, then place_order succeeds
     preview = await order_service.preview_order(db, user, confirm_high_value=True)
+    assert preview.status == "READY"
+    assert preview.confirmation_id is not None
     assert preview.total == 2454
     assert preview.requires_high_value_confirmation is True
 
@@ -3150,6 +3162,7 @@ async def test_high_value_order_requires_confirm_high_value():
     assert placed.total == 2454
     assert placed.status == "PLACED"
     assert placed.order_code.startswith("TG-")
+    order_service.clear_high_value_previews()
 
 
 def test_run_evals_summary_splits_rate_limited_vs_clean_latency():
@@ -5709,6 +5722,209 @@ async def test_search_dishes_did_you_mean_filters_unsafe_dishes():
     # Unsafe shellfish dishes must NEVER appear in did_you_mean
     suggested = res.get("did_you_mean", []) if isinstance(res, dict) else []
     assert all("prawn" not in s.lower() for s in suggested)
+
+
+@pytest.mark.asyncio
+async def test_phase46_mcp_cart_diet_description_allergens_and_download_guard(tmp_path):
+    import io
+    import zipfile
+    from pathlib import Path
+
+    from fastapi import HTTPException
+
+    from app.mcp_server import server as mcp_srv
+    from app.models.cart import CartItem
+    from app.models.restaurant import Dish, Restaurant
+    from app.schemas.auth import ProfileUpdateRequest, SignupRequest
+    from app.services import auth_service, cart_service, guardrail_service
+
+    # 1. MCP restaurant schema removes raw description (injection surface)
+    assert "description" not in mcp_srv.McpRestaurantOut.model_fields
+    assert "description" not in mcp_srv.DishOut.model_fields if hasattr(mcp_srv, "DishOut") else True
+
+    # 2. Diet validation normalization + 400 rejection + fail-closed guardrail
+    assert guardrail_service.validate_diet_input("vegetarian") == "veg"
+    assert guardrail_service.validate_diet_input("pure veg") == "veg"
+    assert guardrail_service.validate_diet_input("non veg") == "nonveg"
+    assert guardrail_service.validate_diet_input("non-veg") == "nonveg"
+    assert guardrail_service.validate_diet_input("egg") == "eggetarian"
+    with pytest.raises(ValueError):
+        guardrail_service.validate_diet_input("keto")
+
+    # Unknown stored diet fails CLOSED (blocks non-veg, allows veg)
+    with pytest.raises(HTTPException) as exc_fc:
+        guardrail_service.check_diet("mystery_diet", "nonveg", False)
+    assert exc_fc.value.status_code == 400
+    guardrail_service.check_diet("mystery_diet", "veg", False)
+
+    # Signup, profile update, and eval token API reject unknown diet with HTTP 400
+    class _StubDB:
+        def add(self, obj):
+            pass
+
+        async def execute(self, stmt):
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            obj.id = 999
+
+    with patch("app.services.auth_service.hash_password", return_value="h"):
+        with pytest.raises(HTTPException) as exc_su:
+            await auth_service.create_user(
+                _StubDB(),
+                SignupRequest(email="bad@x.com", password="pw", name="Bad", diet="alien"),
+            )
+        assert exc_su.value.status_code == 400
+
+        u_upd = _make_user(997)
+        with pytest.raises(HTTPException) as exc_up:
+            await auth_service.update_user_profile(
+                _StubDB(),
+                u_upd,
+                ProfileUpdateRequest(diet="keto"),
+            )
+        assert exc_up.value.status_code == 400
+
+    async def _ov_db():
+        yield _StubDB()
+
+    app.dependency_overrides[get_db] = _ov_db
+    try:
+        with patch("app.routers.eval_token.hash_password", return_value="h"):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                r_bad = await client.post("/api/eval/token", json={"diet": "keto"})
+                assert r_bad.status_code == 400
+    finally:
+        app.dependency_overrides.clear()
+
+    # 3. Allergen synonyms normalize both sides & preserve unknown allergens
+    for user_alg, dish_alg in (
+        ("groundnut", "peanut"),
+        ("peanuts", "peanut"),
+        ("milk", "dairy"),
+        ("curd", "dairy"),
+        ("paneer", "dairy"),
+        ("cheese", "dairy"),
+        ("nuts", "tree_nut"),
+        ("nuts", "peanut"),
+        ("soya", "soy"),
+        ("wheat", "gluten"),
+        ("maida", "gluten"),
+        ("prawn", "shellfish"),
+        ("shrimp", "shellfish"),
+        ("crab", "shellfish"),
+        ("anda", "egg"),
+        ("sesame", "sesame"),
+    ):
+        with pytest.raises(HTTPException):
+            guardrail_service.check_allergens([user_alg], [dish_alg])
+
+    norm_profile = guardrail_service.normalize_allergen_list(["groundnut", "nuts", "sesame"])
+    assert "peanut" in norm_profile
+    assert "tree_nut" in norm_profile
+    assert "sesame" in norm_profile
+
+    # 4. add_to_cart quantity=0 removes, negative rejected, replace_cart=true switches restaurants
+    user = User(
+        id=996, email="c@x.com", hashed_password="h", name="Suraj",
+        city="Mumbai", diet="veg", allergens=[], budget=1000,
+    )
+    r1 = Restaurant(
+        id="R1", name="One", city="Mumbai", cuisine="South Indian",
+        description="Safe", lat=19.08, lng=72.88, rating=4.5,
+        open_hours="09:00-23:00", is_open=True, price_band=1,
+    )
+    r2 = Restaurant(
+        id="R2", name="Two", city="Mumbai", cuisine="North Indian",
+        description="Safe", lat=19.08, lng=72.88, rating=4.5,
+        open_hours="09:00-23:00", is_open=True, price_band=1,
+    )
+    d1 = Dish(
+        id="D1", restaurant_id="R1", name="Dosa", veg_type="veg",
+        jain_friendly=True, spice_level=1, allergens=[], price=100, prep_minutes=10, rating=4.5,
+    )
+    d2 = Dish(
+        id="D2", restaurant_id="R2", name="Paneer", veg_type="veg",
+        jain_friendly=False, spice_level=1, allergens=[], price=200, prep_minutes=10, rating=4.5,
+    )
+    dishes_map = {"D1": (d1, r1), "D2": (d2, r2)}
+    cart_rows: list[CartItem] = []
+
+    class _CartDB:
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if sql.startswith("DELETE"):
+                cart_rows.clear()
+                return SimpleNamespace()
+            if "FROM dishes JOIN restaurants" in sql:
+                did = next((str(v) for v in stmt.compile().params.values() if isinstance(v, str)), "")
+                row = dishes_map.get(did)
+                return SimpleNamespace(first=lambda: row)
+            if "FROM cart_items JOIN dishes" in sql:
+                return SimpleNamespace(
+                    all=lambda: [(ci, dishes_map[ci.dish_id][0]) for ci in cart_rows]
+                )
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: list(cart_rows)))
+
+        async def get(self, model, pk):
+            if getattr(model, "__name__", "") == "Restaurant":
+                return r1 if pk == "R1" else r2
+            return dishes_map[pk][0] if pk in dishes_map else None
+
+        def add(self, obj):
+            obj.id = len(cart_rows) + 1
+            cart_rows.append(obj)
+
+        async def delete(self, obj):
+            if obj in cart_rows:
+                cart_rows.remove(obj)
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    cdb = _CartDB()
+    with pytest.raises(HTTPException):
+        await cart_service.add_to_cart(cdb, user, "D1", -1)
+
+    await cart_service.add_to_cart(cdb, user, "D1", 2)
+    assert len(cart_rows) == 1 and cart_rows[0].quantity == 2
+
+    # Other restaurant without replace_cart tells agent to retry with replace_cart=true
+    with pytest.raises(HTTPException) as exc_rest:
+        await cart_service.add_to_cart(cdb, user, "D2", 1, replace_cart=False)
+    assert exc_rest.value.status_code == 409
+    assert "replace_cart=true" in str(exc_rest.value.detail)
+
+    # replace_cart=True clears R1 and adds R2
+    await cart_service.add_to_cart(cdb, user, "D2", 1, replace_cart=True)
+    assert len(cart_rows) == 1 and cart_rows[0].dish_id == "D2"
+
+    # quantity=0 removes the dish
+    await cart_service.add_to_cart(cdb, user, "D2", 0)
+    assert cart_rows == []
+
+    # 5. download_dataset zip-slip protection
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "download_dataset",
+        Path(__file__).resolve().parent.parent / "scripts" / "download_dataset.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("../../evil.txt", "boom")
+    with pytest.raises(ValueError, match="unsafe zip path"):
+        mod._safe_extract_zip(buf.getvalue(), tmp_path / "twiggy_test_zip_extract")
 
 
 

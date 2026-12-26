@@ -30,7 +30,18 @@ async def add_to_cart(
     user: User,
     dish_id: str,
     quantity: int,
-) -> CartItem:
+    *,
+    replace_cart: bool = False,
+) -> CartItem | None:
+    if quantity < 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Quantity must be 0 or greater (use 0 to remove an item).",
+        )
+    if quantity == 0:
+        await set_cart_quantity(session, user, dish_id, 0)
+        return None
+
     stmt = (
         select(Dish, Restaurant)
         .join(Restaurant, Dish.restaurant_id == Restaurant.id)
@@ -54,10 +65,17 @@ async def add_to_cart(
     if existing_items and any(
         item.restaurant_id != dish.restaurant_id for item in existing_items
     ):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Cart contains items from another restaurant. Clear cart first.",
-        )
+        if replace_cart:
+            await session.execute(delete(CartItem).where(CartItem.user_id == user.id))
+            existing_items = []
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Cart contains items from another restaurant. "
+                    "Clear cart first or retry with replace_cart=true."
+                ),
+            )
 
     matching_item = next(
         (item for item in existing_items if item.dish_id == dish.id),

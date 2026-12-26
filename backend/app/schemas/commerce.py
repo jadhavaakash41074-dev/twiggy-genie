@@ -38,7 +38,8 @@ class DishOut(BaseModel):
 
 class CartAddRequest(BaseModel):
     dish_id: str
-    quantity: int = Field(default=1, gt=0)
+    quantity: int = Field(default=1, ge=0)
+    replace_cart: bool = False
 
 
 class CartSetQuantityRequest(BaseModel):

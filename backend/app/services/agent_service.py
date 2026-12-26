@@ -234,9 +234,6 @@ def _format_payload_for_llm(tool_name: str, payload: Any) -> Any:
         for r in payload[:LLM_MAX_RESTAURANTS]:
             if not isinstance(r, dict):
                 continue
-            desc = str(r.get("description") or "").strip()
-            if len(desc) > 100:
-                desc = desc[:97].rstrip() + "..."
             trimmed.append(
                 {
                     "id": r.get("id"),
@@ -246,7 +243,6 @@ def _format_payload_for_llm(tool_name: str, payload: Any) -> Any:
                     "eta_minutes": r.get("eta_minutes"),
                     "distance_km": r.get("distance_km"),
                     "city": r.get("city"),
-                    "description": desc,
                 }
             )
         return trimmed
@@ -494,7 +490,7 @@ _LLM_MCP_TOOL_DESCRIPTIONS: dict[str, str] = {
     "preview_order": (
         "Preview cart & issue confirmation_id (5m TTL). Validates diet, allergens, open, city, budget. "
         "Show summary and get explicit yes before place_order. Ask if name_missing/address_missing/mobile_missing. "
-        "Above Rs 2000 fails unless confirm_high_value=true after user agrees."
+        "Above Rs 2000: first call returns RECONFIRM_REQUIRED (no confirmation_id); after user agrees, call again with confirm_high_value=true."
     ),
     "place_order": (
         "Place order using valid confirmation_id from preview_order AFTER user confirms. "
@@ -1370,6 +1366,8 @@ def _build_tool_event_data(
     if tool_name == "preview_order" and isinstance(payload, dict):
         # Never expose confirmation_id in streamed SSE payloads.
         preview_data = {
+            "status": payload.get("status") or "READY",
+            "message": payload.get("message"),
             "restaurant_id": payload.get("restaurant_id"),
             "restaurant_name": payload.get("restaurant_name"),
             "restaurant_city": payload.get("restaurant_city"),

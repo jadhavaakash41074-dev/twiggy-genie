@@ -7,7 +7,11 @@ from app.database import get_db
 from app.models.user import User
 from app.schemas.order import EvalTokenRequest, EvalTokenResponse
 from app.services.auth_service import create_access_token, hash_password
-from app.services.guardrail_service import normalize_diet
+from app.services.guardrail_service import (
+    normalize_allergen_list,
+    normalize_diet,
+    validate_diet_input,
+)
 from app.services.rate_limit import eval_token_ip_limiter
 
 DEFAULT_EVAL_NAME = "Aarav Sharma"
@@ -39,12 +43,16 @@ async def issue_eval_token(
             detail="Too many eval token requests. Please wait a moment and try again.",
             headers={"Retry-After": str(retry_after)},
         )
+    try:
+        validate_diet_input(payload.diet)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
     user = User(
         email=f"eval-{uuid.uuid4().hex}@eval.local",
         hashed_password=hash_password(str(uuid.uuid4())),
         name=payload.name if payload.name is not None else DEFAULT_EVAL_NAME,
         diet=normalize_diet(payload.diet),
-        allergens=list(payload.allergens) if payload.allergens is not None else [],
+        allergens=normalize_allergen_list(payload.allergens),
         city=payload.city,
         budget=payload.budget,
         address=payload.address,

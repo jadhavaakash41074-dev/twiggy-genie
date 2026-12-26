@@ -31,7 +31,9 @@ class PreviewRequest(BaseModel):
 
 
 class PreviewResponse(BaseModel):
-    confirmation_id: str
+    status: str = "READY"
+    message: str | None = None
+    confirmation_id: str | None = None
     restaurant_id: str
     restaurant_name: str
     restaurant_city: str | None = None
@@ -46,7 +48,7 @@ class PreviewResponse(BaseModel):
     name_missing: bool = False
     address_missing: bool
     mobile_missing: bool
-    expires_at: datetime
+    expires_at: datetime | None = None
     requires_high_value_confirmation: bool
 
 
