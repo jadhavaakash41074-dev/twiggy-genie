@@ -98,6 +98,55 @@ _session_gates: OrderedDict[str, dict[str, Any]] = OrderedDict()
 MAX_SESSION_GATES = 2000
 
 
+_NEG_UPI_RE = re.compile(
+    r"\b(?:no|not|without|don'?t|na|nahi)\b[^.,;]{0,12}\b(?:upi|gpay|google\s*pay|phonepe|paytm)\b"
+    r"|\b(?:upi|gpay|google\s*pay|phonepe|paytm)\b\s*(?:nahi|nhi|na|not)\b",
+    re.IGNORECASE,
+)
+_NEG_COD_RE = re.compile(
+    r"\b(?:no|not|without|don'?t|na|nahi)\b[^.,;]{0,12}\b(?:cod|cash(?:\s+on\s+delivery)?)\b"
+    r"|\b(?:cod|cash(?:\s+on\s+delivery)?)\b\s*(?:nahi|nhi|na|not)\b",
+    re.IGNORECASE,
+)
+_POS_UPI_RE = re.compile(
+    r"\b(?:upi|gpay|google\s*pay|phonepe|paytm|online\s+pay(?:ment)?)\b",
+    re.IGNORECASE,
+)
+_POS_COD_RE = re.compile(
+    r"\b(?:cod|cash\s+on\s+delivery|pay\s+on\s+delivery|cash)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_explicit_payment_choice(message: str) -> str | None:
+    """Return 'upi' or 'cod' only when the user explicitly selects one payment method."""
+    text = (message or "").strip()
+    if not text:
+        return None
+    scrubbed = _NEG_UPI_RE.sub(" ", text)
+    scrubbed = _NEG_COD_RE.sub(" ", scrubbed)
+    has_upi = bool(_POS_UPI_RE.search(scrubbed))
+    has_cod = bool(_POS_COD_RE.search(scrubbed))
+    if has_upi and not has_cod:
+        return "upi"
+    if has_cod and not has_upi:
+        return "cod"
+    return None
+
+
+def record_explicit_payment_choice(
+    session_gate: dict[str, Any] | None,
+    message: str,
+) -> str | None:
+    if session_gate is None:
+        return None
+    choice = extract_explicit_payment_choice(message)
+    if choice in ("cod", "upi"):
+        session_gate["payment_method"] = choice
+        return choice
+    return None
+
+
 def get_session_gate(thread_id: str) -> dict[str, Any]:
     gate = _session_gates.get(thread_id)
     if gate is None:
@@ -1422,10 +1471,9 @@ def _make_mcp_tool(
     args_model = _build_args_model(tool_name, input_schema)
     hv_state = turn_cache if turn_cache is not None else {}
     _hv_wait_key = "__high_value_wait_for_user__"
+    _hv_lock_key = "__preview_order_lock__"
 
-    async def _call_mcp_tool(**kwargs: Any) -> str:
-        clean_args = {k: v for k, v in kwargs.items() if v is not None}
-        safe_args = _sanitize_tool_args(tool_name, clean_args, secrets)
+    async def _run_mcp_tool(clean_args: dict[str, Any], safe_args: dict[str, Any]) -> str:
         dedupe_key = json.dumps({"t": tool_name, "q": clean_args}, sort_keys=True, default=str)
 
         # Turn-scoped code gate: once preview_order returns RECONFIRM_REQUIRED in this
@@ -1518,10 +1566,11 @@ def _make_mcp_tool(
                     await on_event({"type": "tool_start", "tool": tool_name, "args": safe_args})
                     await on_event({"type": "tool_result", "tool": tool_name, "summary": summary})
                 return json.dumps(err_payload)
-            arg_pm = str(clean_args.get("payment_method") or "").strip().lower()
-            if arg_pm in ("cod", "upi"):
-                session_gate["payment_method"] = arg_pm
-            elif not session_gate.get("payment_method"):
+            chosen_pm = str(session_gate.get("payment_method") or "").strip().lower()
+            if chosen_pm not in ("cod", "upi"):
+                # Never trust or forward an LLM-invented payment_method (e.g. default "cod").
+                clean_args.pop("payment_method", None)
+                safe_args.pop("payment_method", None)
                 err_payload = {
                     "error": "PAYMENT_NOT_CHOSEN",
                     "message": (
@@ -1535,6 +1584,9 @@ def _make_mcp_tool(
                     await on_event({"type": "tool_start", "tool": tool_name, "args": safe_args})
                     await on_event({"type": "tool_result", "tool": tool_name, "summary": summary})
                 return json.dumps(err_payload)
+            # Enforce the user's explicitly chosen payment method only.
+            clean_args["payment_method"] = chosen_pm
+            safe_args["payment_method"] = chosen_pm
 
         # Enforce delivery name before preview_order and place_order in CODE (treat empty/Guest/Eval User as missing).
         if (
@@ -1694,6 +1746,18 @@ def _make_mcp_tool(
             if tool_name == "preview_order" and _BUDGET_ERR_RE.search(err_msg):
                 return _format_budget_error_for_llm(err_msg)
             return f"ERROR: {err_msg}"
+
+    async def _call_mcp_tool(**kwargs: Any) -> str:
+        clean_args = {k: v for k, v in kwargs.items() if v is not None}
+        safe_args = _sanitize_tool_args(tool_name, clean_args, secrets)
+        if tool_name == "preview_order":
+            hv_lock = hv_state.get(_hv_lock_key)
+            if hv_lock is None:
+                hv_lock = asyncio.Lock()
+                hv_state[_hv_lock_key] = hv_lock
+            async with hv_lock:
+                return await _run_mcp_tool(clean_args, safe_args)
+        return await _run_mcp_tool(clean_args, safe_args)
 
     return StructuredTool.from_function(
         coroutine=_call_mcp_tool,
@@ -2599,6 +2663,7 @@ async def run_agent_turn(
         if session_gate is not None
         else (get_session_gate(_turn_thread_id) if _enforce_gates else None)
     )
+    record_explicit_payment_choice(active_gate, message)
     llm_time_s = 0.0
     turn_in_tokens: int | None = None
     turn_out_tokens: int | None = None
@@ -2889,6 +2954,7 @@ async def stream_agent_turn(
         if session_gate is not None
         else (get_session_gate(_turn_thread_id) if _enforce_gates else None)
     )
+    record_explicit_payment_choice(active_gate, message)
     llm_calls_count = 0
     llm_time_s = 0.0
     turn_in_tokens: int | None = None

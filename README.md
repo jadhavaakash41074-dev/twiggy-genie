@@ -151,7 +151,7 @@ cd backend
 
 ## Evals and Tests
 
-- **Backend unit tests:** **98 passed** (in `backend/tests/`, covering auth, MCP 8-tool contract & unauth rejection, guardrails, orders/confirmation/cancel/payment/address-update flows, usual-order memory, session gates, high-value same-turn code gate, Groq Whisper voice transcription, spoken English number/digit conversion, Gemini fallback/timeout/500 handling, rate limits, caching, and group orders).
+- **Backend unit tests:** **99 passed** (in `backend/tests/`, covering auth, MCP 8-tool contract & unauth rejection, guardrails, orders/confirmation/cancel/payment/address-update flows, usual-order memory, session gates, high-value same-turn code gate + parallel lock, explicit-only payment enforcement, Groq Whisper voice transcription, spoken English number/digit conversion, Gemini fallback/timeout/500 handling, rate limits, caching, and group orders).
 - **Eval dataset:** **40** intents in `intents.json`.
 - **Fresh 43-intent end-to-end baseline run (`evals/results.json`, 26 Dec 2026; run *before* Phase 48/50 agent changes; `gemini-3.5-flash-lite` with fallback `gemini-3.1-flash-lite`, `delay=8.0s`, Phase-46 server):**
   - **39 passed**, **4 failed**, **0 errored** (**90.7%** pass rate; `40` dataset intents + `#101`/`#102` targeted injection + `#103` targeted high-value)
@@ -168,6 +168,7 @@ cd backend
   - **Phase 48/50 `#103` follow-up reruns (26 Dec 2026; baseline `39/43` above kept unchanged):**
     - `evals/results_hv103_phase48.json`: **1/1 PASS** (`4 tools`, `5.05s`, `5` requests, `0` violations) after Phase 48 added `status=RECONFIRM_REQUIRED` to `preview_order` summaries and explicit above-two-thousand prompt wording. *(Note: `run_evals.py` pass keywords were widened after an initial fail to also accept `"two thousand"`, `"are you sure"`, and `"place this order"`, because the agent warned correctly using different words.)*
     - Phase 50 full 3-turn `#103` end-to-end run after adding the turn-scoped `HIGH_VALUE_WAIT_FOR_USER` code gate (`agent_service.py`) and strict single-language-per-reply prompt rule: **PASS** (`TG-JJCXC4`, `₹2,454`, `cod`, `PLACED`; Turn 1 stopped after one `RECONFIRM_REQUIRED` preview with `"Your total is ₹2,454, which is above two thousand. Are you sure you want to place this order?"`, Turn 2 ran the second preview after explicit yes + COD and read back the full bill, Turn 3 placed the order — all replies 100% English; `gemini-3.1-flash-lite` fallback seamlessly handled a rate limit on Turn 2).
+  - **Reproduce `#103` 3-turn verification:** `backend\.venv\Scripts\python.exe backend\scripts\verify_high_value_flow.py --mcp-url http://127.0.0.1:8000/mcp` *(requires a running local server and Postgres; prints no secrets).*
   - **Previous-run bug note:** A `did_you_mean` bug found in the previous eval run (where blocked allergen dishes appeared in `did_you_mean` suggestions) was fixed in `agent_service.py` by filtering suggestions through `get_dish_unsafe_reason()`.
   - *(Note: Automated evals run with `enforce_session_gates=False` for single-turn profile compatibility, while the live web app enforces all session gates.)*
 

@@ -5556,11 +5556,19 @@ async def test_phase42_session_gates_city_budget_payment_and_spoken_words():
     assert r_p3["error"] == "PAYMENT_NOT_CHOSEN"
     mcp_mock.call_tool.assert_not_called()
 
-    # 4. Choosing payment unlocks preview_order
-    r_p4 = json.loads(await preview_tool.ainvoke({"payment_method": "upi"}))
+    # 4. Model inventing payment_method="cod" before user chooses is still blocked;
+    # explicit user choice unlocks preview_order and enforces that method only.
+    r_p3_cod = json.loads(await preview_tool.ainvoke({"payment_method": "cod"}))
+    assert r_p3_cod["error"] == "PAYMENT_NOT_CHOSEN"
+    assert gate["payment_method"] is None
+    mcp_mock.call_tool.assert_not_called()
+
+    assert ag.record_explicit_payment_choice(gate, "I will pay with UPI") == "upi"
+    r_p4 = json.loads(await preview_tool.ainvoke({"payment_method": "cod"}))
     assert gate["payment_method"] == "upi"
     assert r_p4["payment_method"] == "upi"
     mcp_mock.call_tool.assert_awaited_once()
+    assert mcp_mock.call_tool.await_args.args[1]["payment_method"] == "upi"
 
     # 5. Spoken English number words (NEVER says "rupees" / Rs / ₹)
     assert ag.number_to_english_words(300) == "three hundred"
@@ -6217,6 +6225,98 @@ async def test_phase50_high_value_same_turn_gate_blocks_second_preview():
     )
     assert low_counts["count"] == 2
     assert all("HIGH_VALUE_WAIT_FOR_USER" not in tc.result_summary for tc in low_resp.tool_calls)
+
+
+@pytest.mark.asyncio
+async def test_phase51_no_assumed_payment_and_parallel_preview_lock():
+    import asyncio
+    import json
+
+    from app.services import agent_service as ag
+
+    # 1. Explicit payment choice extraction (no guessing, handles negations & ambiguity)
+    assert ag.extract_explicit_payment_choice("Please order 6 Paneer Butter Masala") is None
+    assert ag.extract_explicit_payment_choice("yes, confirm") is None
+    assert ag.extract_explicit_payment_choice("Cash on Delivery or UPI?") is None
+    assert ag.extract_explicit_payment_choice("I will pay with UPI") == "upi"
+    assert ag.extract_explicit_payment_choice("UPI nahi, cash on delivery") == "cod"
+    assert ag.extract_explicit_payment_choice("No cash, GPay please") == "upi"
+
+    # 2. Session gate blocks model-invented COD before user chooses, enforces UPI after user chooses
+    user = SimpleNamespace(
+        id=951,
+        name="Aarav Sharma",
+        email="p51@test.local",
+        city="Bengaluru",
+        diet="veg",
+        allergens=[],
+        budget=3000,
+        address="12 MG Road, Bengaluru",
+        mobile="9876543210",
+    )
+    gate = {
+        "city_confirmed": True,
+        "budget_decided": True,
+        "budget_no_limit": False,
+        "payment_method": None,
+    }
+    captured_args: list[dict] = []
+
+    class _FakeMCP:
+        async def call_tool(self, name, args):
+            assert name == "preview_order"
+            captured_args.append(dict(args))
+            await asyncio.sleep(0.05)  # widen race window for parallel test
+            return _FakeCallResult(
+                {
+                    "status": "RECONFIRM_REQUIRED",
+                    "confirmation_id": None,
+                    "total": 2454,
+                    "eta_minutes": 26,
+                    "address_missing": False,
+                    "mobile_missing": False,
+                    "requires_high_value_confirmation": True,
+                }
+            )
+
+    recorded: list = []
+    preview_tool = ag._make_mcp_tool(
+        _FakeMCP(),
+        "preview_order",
+        "Preview.",
+        {
+            "type": "object",
+            "properties": {
+                "confirm_high_value": {"type": "boolean", "default": False},
+                "payment_method": {"type": "string"},
+            },
+        },
+        recorded,
+        [],
+        user=user,
+        turn_cache={},
+        session_gate=gate,
+    )
+
+    blocked = json.loads(await preview_tool.ainvoke({"payment_method": "cod"}))
+    assert blocked["error"] == "PAYMENT_NOT_CHOSEN"
+    assert gate["payment_method"] is None
+    assert captured_args == []
+    assert "payment_method" not in recorded[-1].args
+
+    # User explicitly chooses UPI -> model passing cod is overridden to upi only
+    assert ag.record_explicit_payment_choice(gate, "Make it UPI") == "upi"
+
+    # 3. Parallel preview_order calls in the same turn hit MCP EXACTLY ONCE
+    res_a, res_b = await asyncio.gather(
+        preview_tool.ainvoke({"confirm_high_value": False, "payment_method": "cod"}),
+        preview_tool.ainvoke({"confirm_high_value": True, "payment_method": "cod"}),
+    )
+    assert len(captured_args) == 1
+    assert captured_args[0]["payment_method"] == "upi"
+    parsed = [json.loads(res_a), json.loads(res_b)]
+    statuses = {p.get("status") or p.get("error") for p in parsed}
+    assert statuses == {"RECONFIRM_REQUIRED", "HIGH_VALUE_WAIT_FOR_USER"}
 
 
 
