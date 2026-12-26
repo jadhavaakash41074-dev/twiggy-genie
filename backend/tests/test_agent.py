@@ -5927,6 +5927,298 @@ async def test_phase46_mcp_cart_diet_description_allergens_and_download_guard(tm
         mod._safe_extract_zip(buf.getvalue(), tmp_path / "twiggy_test_zip_extract")
 
 
+def test_phase48_reconfirm_required_summary_and_prompt():
+    from app.services.agent_service import (
+        GENIE_SYSTEM_PROMPT,
+        _LLM_MCP_TOOL_DESCRIPTIONS,
+        _summarize_result,
+    )
+
+    reconfirm_summary = _summarize_result(
+        "preview_order",
+        {
+            "status": "RECONFIRM_REQUIRED",
+            "confirmation_id": None,
+            "total": 2454,
+            "eta_minutes": 26,
+            "address_missing": False,
+            "mobile_missing": False,
+            "requires_high_value_confirmation": True,
+        },
+    )
+    assert "RECONFIRM_REQUIRED" in reconfirm_summary
+    assert "status=RECONFIRM_REQUIRED" in reconfirm_summary
+    assert "total=Rs 2454" in reconfirm_summary
+
+    ready_summary = _summarize_result(
+        "preview_order",
+        {
+            "status": "READY",
+            "confirmation_id": "abc123",
+            "total": 450,
+            "eta_minutes": 20,
+            "address_missing": False,
+            "mobile_missing": False,
+            "requires_high_value_confirmation": False,
+        },
+    )
+    assert "RECONFIRM_REQUIRED" not in ready_summary
+    assert "Preview total=Rs 450" in ready_summary
+
+    prompt_low = GENIE_SYSTEM_PROMPT.lower()
+    assert "reconfirm_required" in prompt_low
+    assert "above two thousand" in prompt_low
+    assert "never call preview_order a second time in the same turn" in prompt_low
+    assert "pakka order karun?" in prompt_low
+
+    desc_low = _LLM_MCP_TOOL_DESCRIPTIONS["preview_order"].lower()
+    assert "reconfirm_required" in desc_low
+    assert "never call a second preview_order in the same turn" in desc_low
+
+
+@pytest.mark.asyncio
+async def test_phase50_high_value_same_turn_gate_blocks_second_preview():
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    from app.services.agent_service import (
+        GENIE_SYSTEM_PROMPT,
+        run_agent_turn,
+        stream_agent_turn,
+    )
+
+    assert "one language per reply" in GENIE_SYSTEM_PROMPT.lower()
+
+    user = SimpleNamespace(
+        id=950,
+        name="Aarav Sharma",
+        email="hv50@test.local",
+        city="Bengaluru",
+        diet="veg",
+        allergens=["peanut"],
+        budget=3000,
+        address="12 MG Road, Bengaluru",
+        mobile="9876543210",
+    )
+
+    def _make_hv_mcp_factory(preview_counter: dict[str, int], *, high_value: bool = True):
+        class _FakeHVClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+            async def list_tools(self):
+                return [
+                    _FakeTool(
+                        "preview_order",
+                        "Preview order.",
+                        {
+                            "type": "object",
+                            "properties": {
+                                "confirm_high_value": {"type": "boolean", "default": False},
+                                "payment_method": {"type": "string"},
+                            },
+                        },
+                    )
+                ]
+
+            async def call_tool(self, name, args):
+                assert name == "preview_order"
+                preview_counter["count"] += 1
+                if not high_value:
+                    return _FakeCallResult(
+                        {
+                            "status": "READY",
+                            "confirmation_id": f"conf-low-{preview_counter['count']}",
+                            "total": 450,
+                            "eta_minutes": 20,
+                            "address_missing": False,
+                            "mobile_missing": False,
+                            "requires_high_value_confirmation": False,
+                        }
+                    )
+                if preview_counter["count"] == 1:
+                    return _FakeCallResult(
+                        {
+                            "status": "RECONFIRM_REQUIRED",
+                            "confirmation_id": None,
+                            "total": 2454,
+                            "eta_minutes": 26,
+                            "address_missing": False,
+                            "mobile_missing": False,
+                            "requires_high_value_confirmation": True,
+                        }
+                    )
+                assert args.get("confirm_high_value") is True
+                return _FakeCallResult(
+                    {
+                        "status": "READY",
+                        "confirmation_id": "conf-hv-2",
+                        "total": 2454,
+                        "eta_minutes": 26,
+                        "address_missing": False,
+                        "mobile_missing": False,
+                        "requires_high_value_confirmation": True,
+                    }
+                )
+
+        @asynccontextmanager
+        async def _factory(_token: str):
+            yield _FakeHVClient()
+
+        return _factory
+
+    # 1. run_agent_turn: model attempts TWO preview_order calls in Turn 1 -> 2nd blocked!
+    hv_counts = {"count": 0}
+    seen_tool_msgs: list[str] = []
+
+    class _DoublePreviewLLM(BaseChatModel):
+        call_idx: int = 0
+        phase: str = "turn1"
+
+        @property
+        def _llm_type(self) -> str:
+            return "fake-double-preview"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise NotImplementedError
+
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            from langchain_core.outputs import ChatGeneration, ChatResult
+
+            for m in messages:
+                if isinstance(m, ToolMessage) and str(m.content) not in seen_tool_msgs:
+                    seen_tool_msgs.append(str(m.content))
+
+            self.call_idx += 1
+            if self.phase == "turn1":
+                if self.call_idx == 1:
+                    msg = AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "p1",
+                                "name": "preview_order",
+                                "args": {"confirm_high_value": False, "payment_method": "cod"},
+                                "type": "tool_call",
+                            }
+                        ],
+                    )
+                elif self.call_idx == 2:
+                    msg = AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "p2",
+                                "name": "preview_order",
+                                "args": {"confirm_high_value": True, "payment_method": "cod"},
+                                "type": "tool_call",
+                            }
+                        ],
+                    )
+                else:
+                    msg = AIMessage(content="Your total is ₹2,454, which is above two thousand.")
+            else:
+                if self.call_idx == 1:
+                    msg = AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "id": "p3",
+                                "name": "preview_order",
+                                "args": {"confirm_high_value": True, "payment_method": "cod"},
+                                "type": "tool_call",
+                            }
+                        ],
+                    )
+                else:
+                    msg = AIMessage(content="Second preview ready.")
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+    factory = _make_hv_mcp_factory(hv_counts, high_value=True)
+    llm1 = _DoublePreviewLLM(phase="turn1")
+    resp1 = await run_agent_turn(
+        db=None,
+        user=user,
+        user_token="tok-hv",
+        message="order 6 paneer butter masala",
+        session_id="sess-hv50",
+        mcp_url="http://fake/mcp",
+        llm=llm1,
+        mcp_client_factory=factory,
+        enforce_session_gates=False,
+    )
+    assert hv_counts["count"] == 1
+    assert len(resp1.tool_calls) == 2
+    assert "RECONFIRM_REQUIRED" in resp1.tool_calls[0].result_summary
+    assert resp1.tool_calls[1].result_summary == "ERROR: HIGH_VALUE_WAIT_FOR_USER"
+    assert any("HIGH_VALUE_WAIT_FOR_USER" in m for m in seen_tool_msgs)
+
+    # 2. Next user turn resets the gate -> preview_order(confirm_high_value=True) succeeds!
+    seen_tool_msgs.clear()
+    llm2 = _DoublePreviewLLM(phase="turn2")
+    resp2 = await run_agent_turn(
+        db=None,
+        user=user,
+        user_token="tok-hv",
+        message="yes, confirmed above two thousand",
+        session_id="sess-hv50",
+        mcp_url="http://fake/mcp",
+        llm=llm2,
+        mcp_client_factory=factory,
+        enforce_session_gates=False,
+    )
+    assert hv_counts["count"] == 2
+    assert len(resp2.tool_calls) == 1
+    assert "RECONFIRM_REQUIRED" not in resp2.tool_calls[0].result_summary
+    assert any("conf-hv-2" in m for m in seen_tool_msgs)
+
+    # 3. stream_agent_turn enforces the exact same same-turn blocking gate!
+    stream_counts = {"count": 0}
+    stream_factory = _make_hv_mcp_factory(stream_counts, high_value=True)
+    events = [
+        ev
+        async for ev in stream_agent_turn(
+            db=None,
+            user=user,
+            user_token="tok-hv-stream",
+            message="order 6 paneer butter masala",
+            session_id="sess-hv50-stream",
+            mcp_url="http://fake/mcp",
+            llm=_DoublePreviewLLM(phase="turn1"),
+            mcp_client_factory=stream_factory,
+            enforce_session_gates=False,
+        )
+    ]
+    assert stream_counts["count"] == 1
+    tr_events = [e for e in events if e.get("type") == "tool_result" and e.get("tool") == "preview_order"]
+    assert len(tr_events) == 2
+    assert "RECONFIRM_REQUIRED" in tr_events[0]["summary"]
+    assert tr_events[1]["summary"] == "ERROR: HIGH_VALUE_WAIT_FOR_USER"
+
+    # 4. Below-2000 preview is unaffected (both calls reach MCP cleanly).
+    low_counts = {"count": 0}
+    low_factory = _make_hv_mcp_factory(low_counts, high_value=False)
+    low_resp = await run_agent_turn(
+        db=None,
+        user=user,
+        user_token="tok-low",
+        message="order 1 paneer butter masala",
+        session_id="sess-low50",
+        mcp_url="http://fake/mcp",
+        llm=_DoublePreviewLLM(phase="turn1"),
+        mcp_client_factory=low_factory,
+        enforce_session_gates=False,
+    )
+    assert low_counts["count"] == 2
+    assert all("HIGH_VALUE_WAIT_FOR_USER" not in tc.result_summary for tc in low_resp.tool_calls)
+
+
 
 
 

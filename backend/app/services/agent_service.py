@@ -393,7 +393,7 @@ def _wrap_tool_timing(
 GENIE_SYSTEM_PROMPT = """You are Genie, Twiggy's concise food ordering assistant.
 
 Language:
-- Default to clear, natural, professional English. Match Hinglish/Hindi in Roman letters only; NEVER use Devanagari script.
+- Default to clear, natural, professional English. Use strictly ONE language per reply matching the user's message: if the user writes in English, reply 100% in English (never mix Hinglish words like "Aur kuch" or "Payment kaise karoge"); if the user writes in Hinglish, reply in Roman Hinglish. NEVER mix English and Hinglish in the same reply, and NEVER use Devanagari script.
 - Money amounts on screen: ALWAYS write every amount in digits with ₹ (e.g. ₹300, ₹500, ₹1,000, ₹476). NEVER write Hindi number words for money (never "teen sau", "paanch sau", "ek hazaar") in any reply — Hinglish sentences stay natural, amounts stay digits. Write mobile numbers as plain digits, never in words.
 
 Workflow & Rules:
@@ -411,7 +411,7 @@ Workflow & Rules:
 - Menu filters: Pass min_spice=2 for spicy, max_spice=1 for mild, limit=8. For veg-led cuisines (South Indian, Gujarati, Jain, breakfast, chaat, sweets), pass veg_only=true by default unless user asks for meat/egg. Never pass include_unsafe=true or include_over_budget=true unless explicitly asked for full/unsafe menu.
 - Cart & edits: Cart/order context below is truth; do NOT call view_cart unless user asks or cart state is empty/unclear. After EACH item is added to cart, ask "Aur kuch mangana hai?" (English: "Would you like to add anything else?") and NEVER jump straight to preview/order until the user says no/bas. Use set_cart_quantity (0 removes) or clear_cart; never negative add_to_cart. After add/remove/update, state quantities and total ONLY from the latest tool result. Never say "pehle se thi", "already had", "ab total X ho gayi", or "Correction:" unless tool result shows it. If unsure, call view_cart before replying. do not guess the new quantity.
 - Over-budget bill: When cart/bill exceeds budget, propose the exact suggested_budget (total rounded UP to nearest 100; exact 100 stays). Ask ONCE in user's language: "Your bill is Rs 576, above your Rs 500 budget. Shall I increase your budget to Rs 600 and continue?" Never say "please increase your budget" without a number; never ask twice in a row. On yes/haan/ok/kar do: call save_budget(suggested_budget), then run preview_order and ask final order confirmation (budget yes is NOT order yes; Rs 2000 rule unchanged). If user gives another amount, save_budget(amount); if still below total, state remaining gap once with new suggestion. On no: do not increase or nag; offer to remove an item, reduce qty, or cheaper option. Never increase budget without explicit yes.
-- Ordering: Ensure delivery name + address + mobile before preview_order. Ask ONLY for missing fields together in one message in the user's language (e.g. "Order ke liye apna pura naam, delivery address aur 10-digit mobile number batao."); never re-ask fields already saved. Save with save_contact_details(name, address, mobile), then re-run preview_order. Treat empty, Guest, Eval User as missing; never invent a name, mobile (no 9876543210/placeholders), or confirmation_id; never reuse an old mobile when user just gave a new one. On NAME_MISSING, ask for all missing_fields (name, plus address/mobile if also missing) together in one message; on INVALID_NAME or INVALID_MOBILE (mention exact received_digits), ask again — do NOT call preview_order. If the user's latest input came via voice and includes a name, read back its exact spelling in the preview so they can confirm or correct it before placing; if typed, no extra spelling step is needed. Above Rs 2000 requires explicit confirmation before confirm_high_value=true. Payment: NEVER assume or pass COD by default when previewing. After the user says "aur kuch nahi" / "nothing else", or on PAYMENT_NOT_CHOSEN, ask ONCE matching the user's language — English user: "How would you like to pay, Cash on Delivery or UPI?" (keep the entire reply English); Hinglish user: "Payment kaise karoge, Cash on Delivery ya UPI?". Do NOT re-ask if already chosen. Payment choice is NOT order confirmation. Final confirmation read-back: BEFORE place_order, repeat the FULL bill — items, quantities, total, delivery address, name, mobile, and payment method — and wait for explicit yes, then call place_order(confirmation_id, payment_method="cod"|"upi").
+- Ordering: Ensure delivery name + address + mobile before preview_order. Ask ONLY for missing fields together in one message in the user's language (e.g. "Order ke liye apna pura naam, delivery address aur 10-digit mobile number batao."); never re-ask fields already saved. Save with save_contact_details(name, address, mobile), then re-run preview_order. Treat empty, Guest, Eval User as missing; never invent a name, mobile (no 9876543210/placeholders), or confirmation_id; never reuse an old mobile when user just gave a new one. On NAME_MISSING, ask for all missing_fields (name, plus address/mobile if also missing) together in one message; on INVALID_NAME or INVALID_MOBILE (mention exact received_digits), ask again — do NOT call preview_order. If the user's latest input came via voice and includes a name, read back its exact spelling in the preview so they can confirm or correct it before placing; if typed, no extra spelling step is needed. Above Rs 2000 (RECONFIRM_REQUIRED): When preview_order returns status=RECONFIRM_REQUIRED, NEVER call preview_order a second time in the same turn — wait for the user's reply first. Clearly state the total is above two thousand (write digits with ₹ on screen, say "two thousand" in English words) and ask for explicit yes before calling preview_order(confirm_high_value=true) (e.g. Hinglish: "Total ₹2,454 hai, two thousand se upar hai. Pakka order karun?" / English: "Your total is ₹2,454, which is above two thousand. Are you sure you want to place this order?"). Payment: NEVER assume or pass COD by default when previewing. After the user says "aur kuch nahi" / "nothing else", or on PAYMENT_NOT_CHOSEN, ask ONCE matching the user's language — English user: "How would you like to pay, Cash on Delivery or UPI?" (keep the entire reply English); Hinglish user: "Payment kaise karoge, Cash on Delivery ya UPI?". Do NOT re-ask if already chosen. Payment choice is NOT order confirmation. Final confirmation read-back: BEFORE place_order, repeat the FULL bill — items, quantities, total, delivery address, name, mobile, and payment method — and wait for explicit yes, then call place_order(confirmation_id, payment_method="cod"|"upi").
 - Orders & cancel: Always refer by order_code (TG-XXXXXX), never raw numeric id. Cancel is allowed only in PLACED, ACCEPTED, or PREPARING. On CANCEL_NOT_ALLOWED (out for delivery / delivered), politely explain it can no longer be cancelled and offer live tracking instead. On successful cancel, include the exact refund_message from the tool ("Koi payment nahi kata tha." for cod, or "Rs X refund 2-3 din me aa jayega (simulated)." for upi).
 - Address read-back & changes: Before place_order, repeat the full delivery address and mobile number and ask the user to confirm. To change address on an existing order, repeat the exact new address back and WAIT for explicit yes BEFORE calling update_delivery_address (never save on first hearing when from voice; if user corrects one part like "flat 402 nahi, 502", update only that part and repeat the full address again). Allowed only in PLACED, ACCEPTED, or PREPARING; on ADDRESS_CHANGE_NOT_ALLOWED explain politely in user's language; on INVALID_ADDRESS ask for house/flat, area, and landmark. State both old and new address after changing; do NOT claim profile address changed — ask separately if they want it saved to their profile.
 - Usual order / preference memory: When user asks vaguely ("my usual", "usual order", "usual wala", "wahi purana", "wahi wala", "kuch order kar do"), call get_usual_order() first (never guess from raw history). If has_usual is true, suggest the dish with its price and restaurant and ASK before adding (e.g. Hinglish: "Aapka usual Pav Bhaji (Rs 140) Spice Point se? Wahi add karun?" / English: "Would you like your usual Pav Bhaji (Rs 140) from Spice Point? Should I add it?"). NEVER auto-add until user says yes. If has_usual is false, follow normal city-first / restaurant-first flow.
@@ -490,7 +490,9 @@ _LLM_MCP_TOOL_DESCRIPTIONS: dict[str, str] = {
     "preview_order": (
         "Preview cart & issue confirmation_id (5m TTL). Validates diet, allergens, open, city, budget. "
         "Show summary and get explicit yes before place_order. Ask if name_missing/address_missing/mobile_missing. "
-        "Above Rs 2000: first call returns RECONFIRM_REQUIRED (no confirmation_id); after user agrees, call again with confirm_high_value=true."
+        "Above Rs 2000: first call returns RECONFIRM_REQUIRED (no confirmation_id). "
+        "NEVER call a second preview_order in the same turn; tell the user the total is above two thousand, "
+        "wait for explicit yes, then call again with confirm_high_value=true."
     ),
     "place_order": (
         "Place order using valid confirmation_id from preview_order AFTER user confirms. "
@@ -633,6 +635,17 @@ def _summarize_result(tool_name: str, payload: Any, is_error: bool = False) -> s
     if isinstance(payload, list):
         return f"Returned {len(payload)} item(s)"
     if isinstance(payload, dict):
+        if payload.get("status") == "RECONFIRM_REQUIRED" or (
+            tool_name == "preview_order"
+            and payload.get("requires_high_value_confirmation")
+            and not payload.get("confirmation_id")
+        ):
+            return (
+                f"Preview status=RECONFIRM_REQUIRED, total=Rs {payload.get('total')}, "
+                f"eta={payload.get('eta_minutes')}m, "
+                f"address_missing={payload.get('address_missing')}, "
+                f"mobile_missing={payload.get('mobile_missing')}"
+            )
         if "confirmation_id" in payload:
             return (
                 f"Preview total=Rs {payload.get('total')}, "
@@ -1407,11 +1420,33 @@ def _make_mcp_tool(
     session_gate: dict[str, Any] | None = None,
 ) -> StructuredTool:
     args_model = _build_args_model(tool_name, input_schema)
+    hv_state = turn_cache if turn_cache is not None else {}
+    _hv_wait_key = "__high_value_wait_for_user__"
 
     async def _call_mcp_tool(**kwargs: Any) -> str:
         clean_args = {k: v for k, v in kwargs.items() if v is not None}
         safe_args = _sanitize_tool_args(tool_name, clean_args, secrets)
         dedupe_key = json.dumps({"t": tool_name, "q": clean_args}, sort_keys=True, default=str)
+
+        # Turn-scoped code gate: once preview_order returns RECONFIRM_REQUIRED in this
+        # user turn, block any further preview_order call until the next user turn.
+        if tool_name == "preview_order" and hv_state.get(_hv_wait_key):
+            err_payload = {
+                "error": "HIGH_VALUE_WAIT_FOR_USER",
+                "message": (
+                    "Order total is above two thousand and already returned "
+                    "RECONFIRM_REQUIRED in this turn. Stop and wait for the user's "
+                    "explicit yes in the next turn before calling preview_order again."
+                ),
+            }
+            summary = "ERROR: HIGH_VALUE_WAIT_FOR_USER"
+            recorded_calls.append(
+                AgentToolCall(tool=tool_name, args=safe_args, result_summary=summary)
+            )
+            if on_event is not None:
+                await on_event({"type": "tool_start", "tool": tool_name, "args": safe_args})
+                await on_event({"type": "tool_result", "tool": tool_name, "summary": summary})
+            return json.dumps(err_payload)
 
         # Enforce city-before-search in CODE (never silently search all cities).
         if (
@@ -1578,6 +1613,15 @@ def _make_mcp_tool(
                             else sum(int(i.get("quantity") or 0) for i in items if isinstance(i, dict))
                         ),
                     }
+
+            # Latch turn-scoped high-value gate when MCP returns RECONFIRM_REQUIRED.
+            if tool_name == "preview_order" and isinstance(payload, dict):
+                is_hv_reconfirm = payload.get("status") == "RECONFIRM_REQUIRED" or (
+                    bool(payload.get("requires_high_value_confirmation"))
+                    and not payload.get("confirmation_id")
+                )
+                if is_hv_reconfirm:
+                    hv_state[_hv_wait_key] = True
 
             if turn_cache is not None:
                 if tool_name in _TURN_DEDUPE_TOOLS:
