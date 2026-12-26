@@ -37,10 +37,169 @@ function getSpeechRecognitionCtor() {
   return window.SpeechRecognition || window.webkitSpeechRecognition || null;
 }
 
+const _ONES = [
+  "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+  "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+  "seventeen", "eighteen", "nineteen",
+];
+const _TENS = ["", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
+
+function intToWords(num) {
+  const n = Math.floor(Math.abs(Number(num)));
+  if (!Number.isFinite(n)) return String(num);
+  if (n < 20) return _ONES[n];
+  if (n < 100) {
+    const rem = n % 10;
+    return rem ? `${_TENS[Math.floor(n / 10)]} ${_ONES[rem]}` : _TENS[Math.floor(n / 10)];
+  }
+  if (n < 1000) {
+    const rem = n % 100;
+    return rem ? `${_ONES[Math.floor(n / 100)]} hundred ${intToWords(rem)}` : `${_ONES[Math.floor(n / 100)]} hundred`;
+  }
+  if (n < 100000) {
+    const rem = n % 1000;
+    return rem ? `${intToWords(Math.floor(n / 1000))} thousand ${intToWords(rem)}` : `${intToWords(Math.floor(n / 1000))} thousand`;
+  }
+  return String(n);
+}
+
+export function numberToEnglishWords(rawNum) {
+  const clean = String(rawNum || "").replace(/,/g, "").trim();
+  if (!clean) return "";
+  if (clean.includes(".")) {
+    const [whole, frac] = clean.split(".", 2);
+    const fracWords = Array.from(frac)
+      .filter((ch) => /\d/.test(ch))
+      .map((ch) => _ONES[Number(ch)])
+      .join(" ");
+    const wholeWord = /^\d+$/.test(whole) ? intToWords(Number(whole)) : whole;
+    return fracWords ? `${wholeWord} point ${fracWords}` : wholeWord;
+  }
+  if (/^\d+$/.test(clean)) return intToWords(Number(clean));
+  return clean;
+}
+
+const HINDI_AMOUNT_PATTERNS = [
+  // Devanagari currency words stripped first
+  [/(?:रुपये|रुपए|रुपया|रु\.)/g, ""],
+  // Devanagari thousands & hundreds (compounds before singles)
+  [/एक\s+ह(?:ज\u093c?|ज़)ार/g, "one thousand"],
+  [/दो\s+ह(?:ज\u093c?|ज़)ार/g, "two thousand"],
+  [/तीन\s+ह(?:ज\u093c?|ज़)ार/g, "three thousand"],
+  [/चार\s+ह(?:ज\u093c?|ज़)ार/g, "four thousand"],
+  [/पा[ँं]च\s+ह(?:ज\u093c?|ज़)ार/g, "five thousand"],
+  [/ह(?:ज\u093c?|ज़)ार/g, "thousand"],
+  [/एक\s+सौ/g, "one hundred"],
+  [/दो\s+सौ/g, "two hundred"],
+  [/तीन\s+सौ/g, "three hundred"],
+  [/चार\s+सौ/g, "four hundred"],
+  [/पा[ँं]च\s+सौ/g, "five hundred"],
+  [/(?:छह|छः|छे)\s+सौ/g, "six hundred"],
+  [/सात\s+सौ/g, "seven hundred"],
+  [/आठ\s+सौ/g, "eight hundred"],
+  [/नौ\s+सौ/g, "nine hundred"],
+  [/सौ/g, "hundred"],
+  [/पचास/g, "fifty"],
+  [/साठ/g, "sixty"],
+  [/सत्तर/g, "seventy"],
+  [/अस्सी/g, "eighty"],
+  [/नब्बे/g, "ninety"],
+  [/चालीस/g, "forty"],
+  [/तीस/g, "thirty"],
+  [/बीस/g, "twenty"],
+  [/दस/g, "ten"],
+  [/पा[ँं]च/g, "five"],
+  [/चार/g, "four"],
+  [/तीन/g, "three"],
+  [/दो/g, "two"],
+  [/एक/g, "one"],
+  // Roman Hinglish thousands & hundreds
+  [/\bek\s+haza?ar\b/gi, "one thousand"],
+  [/\bdo\s+haza?ar\b/gi, "two thousand"],
+  [/\bteen\s+haza?ar\b/gi, "three thousand"],
+  [/\bchaa?r\s+haza?ar\b/gi, "four thousand"],
+  [/\bpaa?nch\s+haza?ar\b/gi, "five thousand"],
+  [/\bhaza?ar\b/gi, "thousand"],
+  [/\bek\s+sau\b/gi, "one hundred"],
+  [/\bdo\s+sau\b/gi, "two hundred"],
+  [/\bteen\s+sau\b/gi, "three hundred"],
+  [/\bchaa?r\s+sau\b/gi, "four hundred"],
+  [/\bpaa?nch\s+sau\b/gi, "five hundred"],
+  [/\b(?:chhe|che|chhah)\s+sau\b/gi, "six hundred"],
+  [/\bsaat\s+sau\b/gi, "seven hundred"],
+  [/\baath\s+sau\b/gi, "eight hundred"],
+  [/\bnau\s+sau\b/gi, "nine hundred"],
+  [/\bsau\b/gi, "hundred"],
+  // Roman Hinglish tens (preserve "ke saath" = "with")
+  [/\bnabbey?\b/gi, "ninety"],
+  [/\b(?:assi|assee)\b/gi, "eighty"],
+  [/\bsattar\b/gi, "seventy"],
+  [/(?<!\bke\s)(?<!\bmere\s)(?<!\baapke\s)(?<!\btumhare\s)(?<!\bhamare\s)(?<!\biske\s)(?<!\buske\s)(?<!\bunke\s)\bsaath\b/gi, "sixty"],
+  [/\bpachaa?s\b/gi, "fifty"],
+  [/\bchaa?lis\b/gi, "forty"],
+  [/\btees\b/gi, "thirty"],
+  [/\b(?:pachchees|pachis)\b/gi, "twenty five"],
+  [/\bbees\b/gi, "twenty"],
+  [/\bpandrah\b/gi, "fifteen"],
+  [/\bdas\b/gi, "ten"],
+];
+
+export function convertHindiAmountsToEnglish(raw) {
+  let s = String(raw || "");
+  // Convert Devanagari phrases BEFORE transliterating to Roman so exact Hindi words match.
+  for (const [pattern, repl] of HINDI_AMOUNT_PATTERNS) {
+    s = s.replace(pattern, repl);
+  }
+  return s;
+}
+
+const MOBILE_SPOKEN_RE = /(?<!\d)(?:(\+?91)[\s-]?)?([6-9](?:[\s-]?\d){9})(?!\d)/g;
+const ORDER_CODE_SPOKEN_RE = /\b(TG|GRP)[\s-]([A-Z0-9]{4,8})\b/g;
+const ORDER_ID_SPOKEN_RE = /\border(?:\s+id)?\s*#?(\d{1,6})\b/gi;
+const PIN_CODE_SPOKEN_RE = /(?<![₹\d])(?<!Rs\s)(?<!Rs\.\s)\b([1-9]\d{5})\b/gi;
+
+function digitsToWords(digits) {
+  return Array.from(String(digits || ""))
+    .filter((ch) => /\d/.test(ch))
+    .map((ch) => _ONES[Number(ch)])
+    .join(" ");
+}
+
+function codeToSpokenChars(code) {
+  return Array.from(String(code || ""))
+    .map((ch) => (/\d/.test(ch) ? _ONES[Number(ch)] : ch))
+    .join(" ");
+}
+
+export function convertIdsAndPhonesToSpokenDigits(raw) {
+  let s = String(raw || "");
+  s = s.replace(MOBILE_SPOKEN_RE, (_, cc, num) => {
+    const digits = String(num).replace(/\D+/g, "");
+    if (digits.length !== 10) return _;
+    const prefix =
+      cc === "+91" ? "plus nine one, " : cc === "91" ? "nine one, " : "";
+    return `${prefix}${digitsToWords(digits.slice(0, 5))}, ${digitsToWords(digits.slice(5))}`;
+  });
+  s = s.replace(ORDER_CODE_SPOKEN_RE, (_, pfx, body) => {
+    return `${Array.from(pfx.toUpperCase()).join(" ")}, ${codeToSpokenChars(body.toUpperCase())}`;
+  });
+  s = s.replace(ORDER_ID_SPOKEN_RE, (_, id) => `order ${digitsToWords(id)}`);
+  s = s.replace(PIN_CODE_SPOKEN_RE, (_, pin) => digitsToWords(pin));
+  return s;
+}
+
 export function cleanTextForSpeech(raw) {
-  let text = transliterateToRoman(String(raw || ""));
-  text = text.replace(/₹\s*(\d+(?:,\d+)*(?:\.\d+)?)/g, "$1 rupees");
-  text = text.replace(/\bRs\.?\s*(\d+(?:,\d+)*(?:\.\d+)?)/gi, "$1 rupees");
+  let text = convertIdsAndPhonesToSpokenDigits(String(raw || ""));
+  text = convertHindiAmountsToEnglish(text);
+  text = transliterateToRoman(text);
+  // Run once more in case transliteration produced any Roman Hindi words (e.g. "sau", "hazaar").
+  text = convertHindiAmountsToEnglish(text);
+  text = text.replace(/₹\s*(\d+(?:,\d+)*(?:\.\d+)?)/g, (_, n) => numberToEnglishWords(n));
+  text = text.replace(/\bRs\.?\s*(\d+(?:,\d+)*(?:\.\d+)?)/gi, (_, n) => numberToEnglishWords(n));
+  text = text.replace(/\b(?:rupees?|rupaye|rupaya|rupaiya|inr)\b/gi, "");
+  text = text.replace(/\b(\d+(?:,\d+)*(?:\.\d+)?)\s*km\b/gi, (_, n) => `${numberToEnglishWords(n)} kilometre`);
+  text = text.replace(/\b(\d+)\s*(?:mins?|minutes?)\b/gi, (_, n) => `${numberToEnglishWords(n)} minute`);
+  text = text.replace(/\b\d+(?:,\d+)*(?:\.\d+)?\b/g, (n) => numberToEnglishWords(n));
   text = text.replace(/```[\s\S]*?```/g, " ");
   text = text.replace(/`([^`]+)`/g, "$1");
   text = text.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");

@@ -159,6 +159,13 @@ export default function OrderTrackingCard({ order, orderCount, onCancelOrder }) 
         <strong>₹{order.total}</strong>
       </div>
 
+      {order.delivery_address && (
+        <div className="tracking-address">
+          <span>📍 </span>
+          <span>{order.delivery_address}</span>
+        </div>
+      )}
+
       {isCancelled && (
         <div className="refund-note">💸 {refundText}</div>
       )}

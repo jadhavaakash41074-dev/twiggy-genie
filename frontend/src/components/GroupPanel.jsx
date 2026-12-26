@@ -55,14 +55,14 @@ export default function GroupPanel({
   );
   const [editingDelivery, setEditingDelivery] = useState(false);
   const [addrInput, setAddrInput] = useState(user?.address || "");
-  const [cityInput, setCityInput] = useState(user?.city || "Bengaluru");
+  const [cityInput, setCityInput] = useState(user?.city || "");
   const [mobileInput, setMobileInput] = useState(user?.mobile || "");
   const [savingDelivery, setSavingDelivery] = useState(false);
   const [deliveryError, setDeliveryError] = useState("");
 
   useEffect(() => {
     setAddrInput(user?.address || "");
-    setCityInput(user?.city || "Bengaluru");
+    setCityInput(user?.city || "");
     setMobileInput(user?.mobile || "");
   }, [user?.address, user?.city, user?.mobile]);
 
@@ -495,6 +495,7 @@ export default function GroupPanel({
                                 value={cityInput}
                                 onChange={(e) => setCityInput(e.target.value)}
                               >
+                                <option value="">Select city</option>
                                 {CITIES.map((c) => (
                                   <option key={c} value={c}>
                                     {c}

@@ -242,6 +242,8 @@ async def test_agent_chat_fake_tool_calling_flow_and_token_forwarding():
         "save_budget",
         "search_dishes",
         "get_weather_suggestion",
+        "get_usual_order",
+        "update_delivery_address",
     }
     assert result.session_id == "sess-flow-1"
     assert "Chaat Hub 1" in result.reply
@@ -2412,7 +2414,7 @@ def test_build_spoken_summary_long_list_order_and_error():
     )
     assert len(order_spoken) <= 200
     assert "TG-AB12CD" in order_spoken
-    assert "30" in order_spoken
+    assert "thirty" in order_spoken
     assert "🎉" not in order_spoken
 
     # Guardrail error spoken is short and clear
@@ -5184,6 +5186,487 @@ async def test_search_dishes_includes_restaurant_context_fields_and_prompt_rules
     assert "Konsa restaurant chunein?" in ag.GENIE_SYSTEM_PROMPT
     assert "sabse nazdeek" in ag.GENIE_SYSTEM_PROMPT
     assert "restaurant name, distance km, ETA min, and rating" in ag.GENIE_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_usual_order_suggestion_guardrails_and_no_autoadd():
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from app.models.order import Order, OrderItem
+    from app.models.restaurant import Dish, Restaurant
+    from app.services import agent_service as ag
+    from app.services import order_service
+
+    now = datetime.now(timezone.utc)
+    past_delivered = now - timedelta(hours=2)
+
+    r_open = Restaurant(
+        id="R010", name="Spice Point", city="Mumbai", cuisine="Street Food",
+        description="Good.", lat=19.08, lng=72.88, rating=4.5,
+        open_hours="09:00-23:00", is_open=True, price_band=1,
+    )
+    r_closed = Restaurant(
+        id="R011", name="Closed Cafe", city="Mumbai", cuisine="Street Food",
+        description="Closed.", lat=19.08, lng=72.88, rating=4.6,
+        open_hours="09:00-23:00", is_open=False, price_band=1,
+    )
+    d_pav_bhaji = Dish(
+        id="D100", restaurant_id="R010", name="Pav Bhaji", veg_type="veg",
+        jain_friendly=False, spice_level=2, allergens=["dairy"], price=140,
+        prep_minutes=12, rating=4.6,
+    )
+    d_dosa = Dish(
+        id="D101", restaurant_id="R010", name="Masala Dosa", veg_type="veg",
+        jain_friendly=False, spice_level=1, allergens=[], price=120,
+        prep_minutes=10, rating=4.5,
+    )
+    d_closed = Dish(
+        id="D102", restaurant_id="R011", name="Closed Samosa", veg_type="veg",
+        jain_friendly=False, spice_level=1, allergens=[], price=80,
+        prep_minutes=10, rating=4.7,
+    )
+
+    def _row(oid, uid, status, placed_at, dish, rest, qty=1):
+        o = Order(
+            id=oid, order_code=f"TG-U{oid:05d}", user_id=uid,
+            restaurant_id=rest.id, status=status, total=int(dish.price) * qty,
+            eta_minutes=20, placed_at=placed_at,
+        )
+        oi = OrderItem(
+            id=oid, order_id=oid, dish_id=dish.id, dish_name=dish.name,
+            unit_price=int(dish.price), quantity=qty, line_total=int(dish.price) * qty,
+        )
+        return (o, oi, dish, rest)
+
+    all_rows = [
+        # Closed restaurant ordered 3 times (must be skipped!)
+        _row(1, 500, "DELIVERED", past_delivered, d_closed, r_closed),
+        _row(2, 500, "DELIVERED", past_delivered, d_closed, r_closed),
+        _row(3, 500, "DELIVERED", past_delivered, d_closed, r_closed),
+        # Pav Bhaji (dairy) ordered 2 times
+        _row(4, 500, "DELIVERED", past_delivered, d_pav_bhaji, r_open),
+        _row(5, 500, "DELIVERED", past_delivered, d_pav_bhaji, r_open),
+        # Masala Dosa (no allergens) ordered 1 time
+        _row(6, 500, "DELIVERED", past_delivered, d_dosa, r_open),
+        # Cancelled / other user orders (must never leak!)
+        _row(7, 500, "CANCELLED", past_delivered, d_dosa, r_open),
+        _row(8, 999, "DELIVERED", past_delivered, d_pav_bhaji, r_open),
+    ]
+
+    class _UsualDB:
+        def __init__(self, target_uid):
+            self.target_uid = target_uid
+
+        async def execute(self, stmt):
+            filtered = [r for r in all_rows if r[0].user_id == self.target_uid and r[0].status != "CANCELLED"]
+            return SimpleNamespace(all=lambda: filtered)
+
+    # 1. Repeat user -> gets Pav Bhaji (most frequent safe open dish; closed cafe skipped!)
+    repeat_user = User(
+        id=500, email="u500@example.com", hashed_password="h", name="Suraj",
+        city="Mumbai", diet="veg", allergens=[], budget=500,
+    )
+    sug = await order_service.get_usual_order_suggestion(_UsualDB(500), repeat_user, now=now)
+    assert sug is not None
+    assert sug["dish_name"] == "Pav Bhaji"
+    assert sug["restaurant_name"] == "Spice Point"
+    assert sug["price"] == 140
+    assert sug["times_ordered"] == 2
+
+    # 2. Same user adds dairy allergy -> Pav Bhaji skipped, falls back to Masala Dosa!
+    repeat_user.allergens = ["dairy"]
+    sug_safe = await order_service.get_usual_order_suggestion(_UsualDB(500), repeat_user, now=now)
+    assert sug_safe is not None
+    assert sug_safe["dish_name"] == "Masala Dosa"
+
+    # 3. Budget lowered below Rs 120 -> nothing suggested
+    repeat_user.budget = 100
+    assert await order_service.get_usual_order_suggestion(_UsualDB(500), repeat_user, now=now) is None
+
+    # 4. City mismatch (Pune) -> Mumbai dish never suggested
+    repeat_user.budget = 500
+    repeat_user.allergens = []
+    repeat_user.city = "Pune"
+    assert await order_service.get_usual_order_suggestion(_UsualDB(500), repeat_user, now=now) is None
+
+    # 5. New user (no history) -> returns None; user 999's orders never leak
+    new_user = User(
+        id=501, email="new@example.com", hashed_password="h", name="New",
+        city="Mumbai", diet="veg", allergens=[], budget=500,
+    )
+    assert await order_service.get_usual_order_suggestion(_UsualDB(501), new_user, now=now) is None
+
+    # 6. Agent tool wrapper never auto-adds and enforces CITY_NOT_SET for demo users
+    demo_user = User(
+        id=502, email="demo@example.com", hashed_password="h", name="Guest",
+        city=None, diet=None, allergens=[], budget=None,
+    )
+    demo_tool = ag._make_get_usual_order_tool(_UsualDB(502), demo_user, [], [])
+    demo_res = json.loads(await demo_tool.ainvoke({}))
+    assert demo_res["error"] == "CITY_NOT_SET"
+
+    repeat_user.city = "Mumbai"
+    usual_tool = ag._make_get_usual_order_tool(_UsualDB(500), repeat_user, [], [])
+    usual_res = json.loads(await usual_tool.ainvoke({}))
+    assert usual_res["has_usual"] is True
+    assert usual_res["auto_added"] is False
+    assert usual_res["suggestion"]["dish_name"] == "Pav Bhaji"
+
+    assert "my usual" in ag.GENIE_SYSTEM_PROMPT
+    assert "wahi wala" in ag.GENIE_SYSTEM_PROMPT
+    assert "NEVER auto-add" in ag.GENIE_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_update_delivery_address_stages_isolation_and_validation():
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi import HTTPException
+
+    from app.models.order import Order
+    from app.models.restaurant import Restaurant
+    from app.services import agent_service as ag
+    from app.services import order_service, voice_service
+
+    now = datetime.now(timezone.utc)
+    owner = User(
+        id=601, email="owner@example.com", hashed_password="h", name="Suraj Kumar",
+        city="Mumbai", diet="veg", allergens=[], budget=500,
+        address="Old Saved Profile Address, Mumbai", mobile="9876543210",
+    )
+    other = User(
+        id=602, email="other@example.com", hashed_password="h", name="Other User",
+        city="Mumbai", diet="veg", allergens=[], budget=500,
+        address="Other Addr", mobile="9876543211",
+    )
+    rest = Restaurant(
+        id="R010", name="Spice Point", city="Mumbai", cuisine="Street Food",
+        description="Good.", lat=19.08, lng=72.88, rating=4.5,
+        open_hours="09:00-23:00", is_open=True, price_band=1,
+    )
+    orders_map = {
+        "TG-AD0001": Order(
+            id=1, order_code="TG-AD0001", user_id=owner.id, restaurant_id="R010",
+            status="PLACED", total=200, eta_minutes=20,
+            delivery_address="Flat 401, Old Nagar, Mumbai",
+            placed_at=now - timedelta(seconds=5),
+        ),
+        "TG-AD0002": Order(
+            id=2, order_code="TG-AD0002", user_id=owner.id, restaurant_id="R010",
+            status="PLACED", total=200, eta_minutes=20,
+            delivery_address="Flat 401, Old Nagar, Mumbai",
+            placed_at=now - timedelta(seconds=90),  # 30% -> PREPARING
+        ),
+        "TG-AD0003": Order(
+            id=3, order_code="TG-AD0003", user_id=owner.id, restaurant_id="R010",
+            status="PLACED", total=200, eta_minutes=20,
+            delivery_address="Flat 401, Old Nagar, Mumbai",
+            placed_at=now - timedelta(seconds=210),  # 70% -> OUT_FOR_DELIVERY
+        ),
+        "TG-AD0004": Order(
+            id=4, order_code="TG-AD0004", user_id=owner.id, restaurant_id="R010",
+            status="PLACED", total=200, eta_minutes=20,
+            delivery_address="Flat 401, Old Nagar, Mumbai",
+            placed_at=now - timedelta(seconds=360),  # 120% -> DELIVERED
+        ),
+        "TG-AD0005": Order(
+            id=5, order_code="TG-AD0005", user_id=owner.id, restaurant_id="R010",
+            status="CANCELLED", total=200, eta_minutes=20,
+            delivery_address="Flat 401, Old Nagar, Mumbai",
+            placed_at=now - timedelta(seconds=10),
+        ),
+    }
+
+    class _AddrDB:
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "FROM order_items" in sql:
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+            params = stmt.compile().params
+            code = next((str(v).upper() for v in params.values() if isinstance(v, str)), "")
+            return SimpleNamespace(scalar_one_or_none=lambda: orders_map.get(code))
+
+        async def get(self, model, pk):
+            if getattr(model, "__name__", "") == "Restaurant":
+                return rest
+            return None
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    db = _AddrDB()
+
+    # 1. Succeeds in PLACED; profile address untouched; returns old + new address
+    res_placed = await order_service.update_delivery_address(
+        db, owner, "TG-AD0001", "Flat 502, Shanti Nagar, Near Metro, Mumbai", now=now
+    )
+    assert res_placed["old_address"] == "Flat 401, Old Nagar, Mumbai"
+    assert res_placed["new_address"] == "Flat 502, Shanti Nagar, Near Metro, Mumbai"
+    assert res_placed["profile_address_updated"] is False
+    assert owner.address == "Old Saved Profile Address, Mumbai"
+    assert res_placed["order"]["delivery_address"] == "Flat 502, Shanti Nagar, Near Metro, Mumbai"
+
+    # 2. Succeeds in PREPARING
+    res_prep = await order_service.update_delivery_address(
+        db, owner, "TG-AD0002", "House 12, MG Road, Opposite Park, Mumbai", now=now
+    )
+    assert res_prep["status"] == "PREPARING"
+    assert orders_map["TG-AD0002"].delivery_address == "House 12, MG Road, Opposite Park, Mumbai"
+
+    # 3. Refused in OUT_FOR_DELIVERY, DELIVERED, CANCELLED
+    for code, expected_stage in (
+        ("TG-AD0003", "out_for_delivery"),
+        ("TG-AD0004", "delivered"),
+        ("TG-AD0005", "cancelled"),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await order_service.update_delivery_address(
+                db, owner, code, "Flat 999, New Tower, Near Mall, Mumbai", now=now
+            )
+        assert exc.value.status_code == 400
+        assert exc.value.detail["error"] == "ADDRESS_CHANGE_NOT_ALLOWED"
+        assert exc.value.detail["stage"] == expected_stage
+        assert orders_map[code].delivery_address == "Flat 401, Old Nagar, Mumbai"
+
+    # 4. Other user's order refused (403)
+    with pytest.raises(HTTPException) as exc_other:
+        await order_service.update_delivery_address(
+            db, other, "TG-AD0001", "Flat 999, New Tower, Near Mall, Mumbai", now=now
+        )
+    assert exc_other.value.status_code == 403
+
+    # 5. Vague addresses rejected via agent tool wrapper
+    addr_tool = ag._make_update_delivery_address_tool(db, owner, [], [])
+    for vague in ("ghar", "home", "my home", "", "abc"):
+        bad = json.loads(await addr_tool.ainvoke({"order_id": "TG-AD0001", "new_address": vague}))
+        assert bad["error"] == "INVALID_ADDRESS"
+
+    # 6. Whisper prompt includes Indian address terms & digits; system prompt has read-back rule
+    for word in ("flat", "house", "road", "nagar", "chowk", "near", "opposite", "landmark", "0 1 2 3 4 5 6 7 8 9"):
+        assert word in voice_service.WHISPER_PROMPT_HINT
+    assert "flat 402 nahi, 502" in ag.GENIE_SYSTEM_PROMPT
+    assert "never save on first hearing when from voice" in ag.GENIE_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_phase42_session_gates_city_budget_payment_and_spoken_words():
+    import json
+
+    from app.services import agent_service as ag
+
+    ag.clear_session_gates()
+    gate = ag.get_session_gate("user:700:session:s1")
+    user = User(
+        id=700, email="p42@example.com", hashed_password="h", name="Suraj Kumar",
+        city="Mumbai", diet="veg", allergens=[], budget=None,
+        address="Flat 502, Shanti Nagar, Near Metro, Mumbai", mobile="9876543210",
+    )
+
+    class _GateDB:
+        async def get(self, model, pk):
+            return user
+
+        async def execute(self, stmt):
+            return SimpleNamespace(all=lambda: [], scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    mcp_mock = AsyncMock()
+    mcp_mock.call_tool = AsyncMock(
+        return_value=_FakeCallResult(
+            {
+                "confirmation_id": "cid-42",
+                "restaurant_id": "R010",
+                "restaurant_name": "Spice Point",
+                "items": [],
+                "total": 300,
+                "eta_minutes": 25,
+                "delivery_name": "Suraj Kumar",
+                "delivery_address": user.address,
+                "delivery_mobile": user.mobile,
+                "payment_method": "upi",
+                "name_missing": False,
+                "address_missing": False,
+                "mobile_missing": False,
+                "requires_high_value_confirmation": False,
+            }
+        )
+    )
+
+    search_tool = ag._make_mcp_tool(
+        mcp_mock, "search_restaurants", "Search.",
+        {"type": "object", "properties": {"cuisine": {"type": "string"}}},
+        [], [], user=user, session_gate=gate,
+    )
+    dishes_tool = ag._make_search_dishes_tool(
+        _GateDB(), user, [], [], session_gate=gate,
+    )
+    preview_tool = ag._make_mcp_tool(
+        mcp_mock, "preview_order", "Preview.",
+        {"type": "object", "properties": {"payment_method": {"type": "string"}}},
+        [], [], user=user, session_gate=gate,
+    )
+    save_city_tool = ag._make_save_city_tool(_GateDB(), user, [], [], session_gate=gate)
+    save_budget_tool = ag._make_save_budget_tool(_GateDB(), user, [], [], session_gate=gate)
+
+    # 1. Search blocked before city confirmed (even with saved city Mumbai)
+    r_sc = json.loads(await search_tool.ainvoke({"cuisine": "South Indian"}))
+    assert r_sc["error"] == "CITY_NOT_CONFIRMED"
+    r_sd = json.loads(await dishes_tool.ainvoke({"query": "dosa"}))
+    assert r_sd["error"] == "CITY_NOT_CONFIRMED"
+    # Preview blocked on city first
+    r_p1 = json.loads(await preview_tool.ainvoke({}))
+    assert r_p1["error"] == "CITY_NOT_CONFIRMED"
+    mcp_mock.call_tool.assert_not_called()
+
+    # 2. Confirm city -> preview now blocked on BUDGET_NOT_DECIDED (never auto-set)
+    await save_city_tool.ainvoke({"city": "Mumbai"})
+    assert gate["city_confirmed"] is True
+    r_p2 = json.loads(await preview_tool.ainvoke({}))
+    assert r_p2["error"] == "BUDGET_NOT_DECIDED"
+    assert user.budget is None
+
+    # 3. Explicit "No limit" decision unlocks budget gate -> preview now blocked on PAYMENT_NOT_CHOSEN
+    await save_budget_tool.ainvoke({})
+    assert gate["budget_decided"] is True
+    assert gate["budget_no_limit"] is True
+    r_p3 = json.loads(await preview_tool.ainvoke({}))
+    assert r_p3["error"] == "PAYMENT_NOT_CHOSEN"
+    mcp_mock.call_tool.assert_not_called()
+
+    # 4. Choosing payment unlocks preview_order
+    r_p4 = json.loads(await preview_tool.ainvoke({"payment_method": "upi"}))
+    assert gate["payment_method"] == "upi"
+    assert r_p4["payment_method"] == "upi"
+    mcp_mock.call_tool.assert_awaited_once()
+
+    # 5. Spoken English number words (NEVER says "rupees" / Rs / ₹)
+    assert ag.number_to_english_words(300) == "three hundred"
+    assert ag.number_to_english_words(500) == "five hundred"
+    assert ag.number_to_english_words(1000) == "one thousand"
+    assert ag.number_to_english_words("1.2") == "one point two"
+    cleaned_speech = ag._clean_for_speech("Budget ₹300, Rs 500 ya 1000? Distance 1.2 km, ETA 25 min.", strip_eta=False)
+    assert "three hundred" in cleaned_speech
+    assert "five hundred" in cleaned_speech
+    assert "one point two kilometre" in cleaned_speech
+    assert "twenty five minute" in cleaned_speech
+    assert "rupee" not in cleaned_speech.lower()
+    assert "₹" not in cleaned_speech
+
+    preview_spoken = ag.build_spoken_summary(
+        "Your bill is ready.",
+        [("preview_order", {"total": 576}, False)],
+    )
+    assert "five hundred seventy six" in preview_spoken
+    assert "rupee" not in preview_spoken.lower()
+
+    rest_spoken = ag.build_spoken_summary(
+        "Which restaurant?",
+        [
+            (
+                "search_restaurants",
+                [
+                    {"name": "Spice Point", "distance_km": 1.2, "eta_minutes": 25},
+                    {"name": "Udupi Hub", "distance_km": 2.4, "eta_minutes": 30},
+                ],
+                False,
+            )
+        ],
+    )
+    assert "Spice Point" in rest_spoken
+    assert "one point two kilometre" in rest_spoken
+    assert "twenty five minute" in rest_spoken
+
+    # 6. Prompt gates present
+    assert "Aur kuch mangana hai?" in ag.GENIE_SYSTEM_PROMPT
+    assert "Budget range kya rakhen?" in ag.GENIE_SYSTEM_PROMPT
+    assert "NEVER infer or auto-set budget" in ag.GENIE_SYSTEM_PROMPT
+    assert "items, quantities, total, delivery address, name, mobile, and payment method" in ag.GENIE_SYSTEM_PROMPT
+    ag.clear_session_gates()
+
+
+def test_phase43_hindi_devanagari_and_digit_amounts_spoken_english():
+    from app.services import agent_service as ag
+
+    # Roman Hinglish amount phrases
+    assert ag._clean_for_speech("teen sau rupaye") == "three hundred"
+    assert ag._clean_for_speech("ek hazaar paanch sau") == "one thousand five hundred"
+    assert ag._clean_for_speech("do sau pachas, chaar sau, chhe sau, saat sau, aath sau, nau sau") == (
+        "two hundred fifty, four hundred, six hundred, seven hundred, eight hundred, nine hundred"
+    )
+    assert ag._clean_for_speech("do hazaar") == "two thousand"
+    assert ag._clean_for_speech("pachas, saath, sattar, assi, nabbe") == (
+        "fifty, sixty, seventy, eighty, ninety"
+    )
+    # "ke saath" (meaning "with") must NOT be corrupted to "ke sixty"
+    assert "ke saath" in ag._clean_for_speech("raita ke saath")
+
+    # Devanagari forms & digits
+    assert ag._clean_for_speech("तीन सौ रुपये") == "three hundred"
+    assert ag._clean_for_speech("पाँच सौ") == "five hundred"
+    assert ag._clean_for_speech("एक हज़ार रुपये") == "one thousand"
+
+    # Digit amounts
+    assert ag._clean_for_speech("₹476") == "four hundred seventy six"
+    assert "rupee" not in ag._clean_for_speech("Total Rs 350 rupaye ₹476").lower()
+
+    # Screen text stays untouched while spoken summary converts to English words
+    screen = "Total bill ₹476 hai. Budget teen sau ya ₹500?"
+    spoken = ag.build_spoken_summary(screen)
+    assert "₹476" in screen
+    assert "four hundred seventy six" in spoken
+    assert "three hundred" in spoken
+    assert "five hundred" in spoken
+    assert "rupee" not in spoken.lower()
+    assert "₹" not in spoken
+
+    # Prompt instructs digits with ₹ on screen, never Hindi number words for money
+    assert "ALWAYS write every amount in digits with ₹" in ag.GENIE_SYSTEM_PROMPT
+    assert "teen sau" in ag.GENIE_SYSTEM_PROMPT
+
+
+def test_phase44_mobile_order_code_pin_spoken_digit_by_digit():
+    from app.services import agent_service as ag
+
+    # Plain 10-digit mobile spoken digit-by-digit with pause after first 5
+    plain = ag._clean_for_speech("Mobile 8654322222")
+    assert "eight six five four three, two two two two two" in plain
+    assert "lakh" not in plain.lower()
+    assert "thousand" not in plain.lower()
+
+    # Spaced 5+5 mobile form
+    spaced = ag._clean_for_speech("Number 86543 22222")
+    assert "eight six five four three, two two two two two" in spaced
+
+    # +91 mobile form
+    plus91 = ag._clean_for_speech("Call +91 98765 43210")
+    assert "plus nine one, nine eight seven six five, four three two one zero" in plus91
+
+    # Order code & PIN spoken digit-by-digit
+    code_spoken = ag._clean_for_speech("Order TG-482910 PIN 400001")
+    assert "T G, four eight two nine one zero" in code_spoken
+    assert "four zero zero zero zero one" in code_spoken
+
+    # Amounts still counted English words (Phase 43 unbroken)
+    mixed = "Total ₹476, mobile 8654322222"
+    mixed_spoken = ag._clean_for_speech(mixed)
+    assert "four hundred seventy six" in mixed_spoken
+    assert "eight six five four three, two two two two two" in mixed_spoken
+    assert "rupee" not in mixed_spoken.lower()
+    # Screen text untouched
+    assert mixed == "Total ₹476, mobile 8654322222"
+
+    # Prompt instructs plain digits for mobile
+    assert "Write mobile numbers as plain digits" in ag.GENIE_SYSTEM_PROMPT
 
 
 

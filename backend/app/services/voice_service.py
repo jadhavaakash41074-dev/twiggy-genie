@@ -21,7 +21,10 @@ MAX_AUDIO_DURATION_SECONDS = 15.0
 WHISPER_PROMPT_HINT = (
     "Pav Bhaji, Biryani, Masala Dosa, Paneer Butter Masala, Soya Chaap, Momos, "
     "Chole Bhature, Idli, Vada, Dal Makhani, Mumbai, Pune, Bengaluru, Delhi, "
-    "Hyderabad, Chennai, Cash on Delivery, UPI, order, confirm, cancel, veg, jain"
+    "Hyderabad, Chennai, Cash on Delivery, UPI, order, confirm, cancel, veg, jain, "
+    "flat, house, road, lane, gali, nagar, chowk, sector, society, apartment, floor, "
+    "near, opposite, landmark, Andheri, Bandra, Indiranagar, Koramangala, Hitech City, "
+    "Connaught Place, Banjara Hills, Kothrud, Shivaji Nagar, T Nagar, 0 1 2 3 4 5 6 7 8 9"
 )
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")

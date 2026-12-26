@@ -646,3 +646,210 @@ async def cancel_order(
     await session.refresh(order)
 
     return await _build_order_out(session, order, now=now)
+
+
+_VAGUE_ADDRESSES = frozenset(
+    {
+        "ghar",
+        "home",
+        "my home",
+        "mera ghar",
+        "meri ghar",
+        "office",
+        "my office",
+        "yahi",
+        "yaha",
+        "yahan",
+        "idhar",
+        "here",
+        "same",
+        "same place",
+        "same address",
+    }
+)
+
+
+def validate_delivery_address(raw_address: str | None) -> str:
+    cleaned = " ".join(str(raw_address or "").strip().split())
+    low = cleaned.lower().strip(".,!?;:")
+    if not cleaned or low in _VAGUE_ADDRESSES or len(cleaned) < 10 or len(cleaned.split()) < 2:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "INVALID_ADDRESS",
+                "message": (
+                    "Please provide a complete delivery address with house/flat number, "
+                    "area, and a nearby landmark."
+                ),
+            },
+        )
+    if len(cleaned) > 300:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "INVALID_ADDRESS",
+                "message": "Delivery address is too long (max 300 characters).",
+            },
+        )
+    return cleaned
+
+
+async def update_delivery_address(
+    session: AsyncSession,
+    user: User,
+    order_id: int | str,
+    new_address: str,
+    now: datetime | None = None,
+) -> dict:
+    """Update delivery_address on an active order owned by user (PLACED/ACCEPTED/PREPARING).
+
+    Does NOT modify user.address; strict per-user isolation.
+    """
+    order = await _resolve_order(session, order_id)
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Order {order_id} not found",
+        )
+    if order.user_id != user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Order does not belong to current user",
+        )
+
+    if now is None:
+        now = datetime.now(timezone.utc)
+    old_status = order.status
+    new_status = compute_status(order, now)
+    if new_status != order.status:
+        order.status = new_status
+
+    if order.status not in CANCELLABLE_ORDER_STATUSES:
+        if new_status != old_status:
+            await session.commit()
+        stage_key = order.status.lower()
+        if order.status == "OUT_FOR_DELIVERY":
+            msg = "Order is already out for delivery, so the address cannot be changed."
+        elif order.status == "DELIVERED":
+            msg = "Order has already been delivered, so the address cannot be changed."
+        elif order.status == "CANCELLED":
+            msg = "Order is cancelled, so the address cannot be changed."
+        else:
+            msg = f"Cannot change address in status '{order.status}'."
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "ADDRESS_CHANGE_NOT_ALLOWED",
+                "stage": stage_key,
+                "message": msg,
+            },
+        )
+
+    cleaned_address = validate_delivery_address(new_address)
+    old_address = order.delivery_address
+    order.delivery_address = cleaned_address
+    await session.commit()
+    await session.refresh(order)
+
+    order_out = await _build_order_out(session, order, now=now)
+    return {
+        "order_code": order_out.order_code,
+        "status": order_out.status,
+        "old_address": old_address,
+        "new_address": cleaned_address,
+        "profile_address_updated": False,
+        "order": order_out.model_dump(mode="json"),
+    }
+
+
+async def get_usual_order_suggestion(
+    session: AsyncSession,
+    user: User,
+    now: datetime | None = None,
+) -> dict | None:
+    """Return user's most frequently ordered DELIVERED dish that passes ALL current guardrails.
+
+    Strictly per-user (user_id == user.id), suggestion-only (never touches cart).
+    Re-checks restaurant open, city match, current diet, current allergens, budget,
+    and dish/restaurant existence. Skips failing dishes and tries the next candidate.
+    """
+    if now is None:
+        now = datetime.now(timezone.utc)
+
+    stmt = (
+        select(Order, OrderItem, Dish, Restaurant)
+        .join(OrderItem, OrderItem.order_id == Order.id)
+        .join(Dish, Dish.id == OrderItem.dish_id)
+        .join(Restaurant, Restaurant.id == Dish.restaurant_id)
+        .where(
+            Order.user_id == user.id,
+            Order.status != "CANCELLED",
+        )
+        .order_by(Order.placed_at.desc(), Order.id.desc())
+    )
+    rows = (await session.execute(stmt)).all()
+    if not rows:
+        return None
+
+    stats: dict[tuple[str, str], dict] = {}
+    for order, oi, dish, rest in rows:
+        # Strict per-user safety belt + live simulated DELIVERED check.
+        if order.user_id != user.id:
+            continue
+        if compute_status(order, now) != "DELIVERED":
+            continue
+        key = (dish.id, rest.id)
+        entry = stats.get(key)
+        if entry is None:
+            stats[key] = {
+                "dish": dish,
+                "rest": rest,
+                "order_ids": {order.id},
+                "total_quantity": int(oi.quantity or 0),
+                "latest_placed_at": _ensure_utc(order.placed_at),
+            }
+        else:
+            entry["order_ids"].add(order.id)
+            entry["total_quantity"] += int(oi.quantity or 0)
+            placed_utc = _ensure_utc(order.placed_at)
+            if placed_utc > entry["latest_placed_at"]:
+                entry["latest_placed_at"] = placed_utc
+
+    if not stats:
+        return None
+
+    ranked = sorted(
+        stats.values(),
+        key=lambda e: (
+            -len(e["order_ids"]),
+            -e["total_quantity"],
+            -e["latest_placed_at"].timestamp(),
+            e["dish"].id,
+        ),
+    )
+
+    for entry in ranked:
+        dish = entry["dish"]
+        rest = entry["rest"]
+        price = int(round(dish.price))
+        try:
+            check_restaurant_open(rest)
+            check_city(user.city, rest.city)
+            check_diet(user.diet, dish.veg_type, dish.jain_friendly)
+            check_allergens(user.allergens or [], dish.allergens or [])
+        except HTTPException:
+            continue
+        if user.budget is not None and price > user.budget:
+            continue
+        return {
+            "dish_id": dish.id,
+            "dish_name": dish.name,
+            "price": price,
+            "restaurant_id": rest.id,
+            "restaurant_name": rest.name,
+            "restaurant_city": rest.city,
+            "times_ordered": len(entry["order_ids"]),
+            "total_quantity": entry["total_quantity"],
+        }
+
+    return None

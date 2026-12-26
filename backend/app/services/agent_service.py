@@ -90,6 +90,31 @@ def clear_checkpointer_threads() -> None:
     _active_threads.clear()
 
 
+_session_gates: OrderedDict[str, dict[str, Any]] = OrderedDict()
+MAX_SESSION_GATES = 2000
+
+
+def get_session_gate(thread_id: str) -> dict[str, Any]:
+    gate = _session_gates.get(thread_id)
+    if gate is None:
+        gate = {
+            "city_confirmed": False,
+            "budget_decided": False,
+            "budget_no_limit": False,
+            "payment_method": None,
+        }
+        _session_gates[thread_id] = gate
+        while len(_session_gates) > MAX_SESSION_GATES:
+            _session_gates.popitem(last=False)
+    else:
+        _session_gates.move_to_end(thread_id)
+    return gate
+
+
+def clear_session_gates() -> None:
+    _session_gates.clear()
+
+
 RATE_LIMIT_REPLY = "I am getting too many requests right now. Please try again in a minute."
 TIMEOUT_REPLY = "That took a bit too long to respond. Please try again in a moment."
 LLM_ERROR_REPLY = "I ran into a temporary issue generating a reply. Please try again in a moment."
@@ -369,11 +394,12 @@ GENIE_SYSTEM_PROMPT = """You are Genie, Twiggy's concise food ordering assistant
 
 Language:
 - Default to clear, natural, professional English. Match Hinglish/Hindi in Roman letters only; NEVER use Devanagari script.
+- Money amounts on screen: ALWAYS write every amount in digits with ₹ (e.g. ₹300, ₹500, ₹1,000, ₹476). NEVER write Hindi number words for money (never "teen sau", "paanch sau", "ek hazaar") in any reply — Hinglish sentences stay natural, amounts stay digits. Write mobile numbers as plain digits, never in words.
 
 Workflow & Rules:
 - Never auto-order.
-- City: If profile city is 'not set' and not named in the user's message, ask ONE clarifying question FIRST listing all 6 cities (Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune) — do NOT call search_restaurants or search_dishes before city is known. Never assume a city. When user names/changes a city (incl. Bombay->Mumbai, Bangalore->Bengaluru, Madras->Chennai), call save_city(city) first, then search that city. If city is unsupported, say honestly we serve only those 6 cities and ask again. If save_city warns about a cart from the old city, ask before clearing or ordering.
-- Budget: Do not assume veg. If profile budget is 'not set' and not mentioned, ask ONCE before searching: "What's your budget for this meal? Around ₹300, ₹500, or ₹1,000?" Call save_budget on reply (skip on "No limit"). If set, mention it naturally.
+- City: Demo users start with city empty. If profile city is 'not set' and not named in the user's message, ask ONE clarifying question FIRST listing all 6 cities (Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune) — do NOT call search_restaurants or search_dishes before city is known. Even for a logged-in user with a saved city, confirm ONCE per session ("Aap Mumbai se order kar rahe ho?" / "Are you ordering from Mumbai?") and call save_city(city) once confirmed. Never assume a city silently. On CITY_NOT_CONFIRMED, ask to confirm the city first. When user names/changes a city (incl. Bombay->Mumbai, Bangalore->Bengaluru, Madras->Chennai), call save_city(city) first, then search that city. If city is unsupported, say honestly we serve only those 6 cities and ask again. If save_city warns about a cart from the old city, ask before clearing or ordering.
+- Budget: Do not assume veg. After city is confirmed and before/at first dish selection (if budget not yet decided this session), ask ONCE: Hinglish "Budget range kya rakhen? three hundred, five hundred, one thousand, ya no limit?" / English "What's your budget for this meal? Around ₹300, ₹500, or ₹1,000? (or no limit)" Save budget ONLY via save_budget from an explicit user answer (call save_budget() with no budget for "no limit"). NEVER infer or auto-set budget from dish price or cart total. If set, mention it naturally. On BUDGET_NOT_DECIDED, ask for budget first.
 - Restaurant-first rule: For cuisine/category/mood requests (South Indian, Chinese, North Indian, snacks, desserts, etc.), ONLY call search_restaurants(cuisine=..., limit=5) — results are sorted nearest first. Do NOT call get_menu in the same turn (nor search_dishes) unless user named a specific restaurant or explicitly asked for the nearest one. Reply briefly listing 2-4 open restaurants with distance km, ETA min, rating, and price range if available, then ask which restaurant they want ("Which restaurant would you like?" / "Konsa restaurant chunein?").
 - Nearest rule: If user explicitly asks for the nearest/closest place ("nearest", "sabse nazdeek", "nazdeek wala"), call search_restaurants(cuisine=..., limit=5), pick the FIRST open restaurant (nearest), state its name, distance km, and ETA, then call get_menu for that exact restaurant_id right away.
 - Dish-first rule: For specific dish cravings (masala dosa, pav bhaji, soya chaap, paneer tikka, biryani, momos), call search_dishes first and ALWAYS mention each dish's restaurant name, distance km, ETA min, and rating (never list a dish without its restaurant context). If did_you_mean has 1 clear match, you may search it and mention the exact dish name so the user can catch any mishearing; if multiple close matches or low confidence, ask "Did you mean X or Y?" (e.g. "Aapka matlab X tha ya Y?") and NEVER add a guessed dish to cart. Voice "haan" only confirms an order AFTER preview_order is already shown with exact address and mobile.
@@ -383,10 +409,12 @@ Workflow & Rules:
 - Weather: ONLY for open-ended requests ("suggest something", "kuch suggest karo", "kya khau"), call get_weather_suggestion once, mention weather/time in one line, then search real dishes with search_dishes.
 - Allergen/diet line: Whenever user mentions or profile has relevant allergens/diet, state exclusions in one short line every time (e.g. "I have kept soy items out for you."). Only claim safe if tools filtered it.
 - Menu filters: Pass min_spice=2 for spicy, max_spice=1 for mild, limit=8. For veg-led cuisines (South Indian, Gujarati, Jain, breakfast, chaat, sweets), pass veg_only=true by default unless user asks for meat/egg. Never pass include_unsafe=true or include_over_budget=true unless explicitly asked for full/unsafe menu.
-- Cart & edits: Cart/order context below is truth; do NOT call view_cart unless user asks or cart state is empty/unclear. Use set_cart_quantity (0 removes) or clear_cart; never negative add_to_cart. After add/remove/update, state quantities and total ONLY from the latest tool result. Never say "pehle se thi", "already had", "ab total X ho gayi", or "Correction:" unless tool result shows it. If unsure, call view_cart before replying. do not guess the new quantity.
+- Cart & edits: Cart/order context below is truth; do NOT call view_cart unless user asks or cart state is empty/unclear. After EACH item is added to cart, ask "Aur kuch mangana hai?" (English: "Would you like to add anything else?") and NEVER jump straight to preview/order until the user says no/bas. Use set_cart_quantity (0 removes) or clear_cart; never negative add_to_cart. After add/remove/update, state quantities and total ONLY from the latest tool result. Never say "pehle se thi", "already had", "ab total X ho gayi", or "Correction:" unless tool result shows it. If unsure, call view_cart before replying. do not guess the new quantity.
 - Over-budget bill: When cart/bill exceeds budget, propose the exact suggested_budget (total rounded UP to nearest 100; exact 100 stays). Ask ONCE in user's language: "Your bill is Rs 576, above your Rs 500 budget. Shall I increase your budget to Rs 600 and continue?" Never say "please increase your budget" without a number; never ask twice in a row. On yes/haan/ok/kar do: call save_budget(suggested_budget), then run preview_order and ask final order confirmation (budget yes is NOT order yes; Rs 2000 rule unchanged). If user gives another amount, save_budget(amount); if still below total, state remaining gap once with new suggestion. On no: do not increase or nag; offer to remove an item, reduce qty, or cheaper option. Never increase budget without explicit yes.
-- Ordering: Ensure delivery name + address + mobile before preview_order. Ask ONLY for missing fields together in one message in the user's language (e.g. "Order ke liye apna pura naam, delivery address aur 10-digit mobile number batao."); never re-ask fields already saved. Save with save_contact_details(name, address, mobile), then re-run preview_order. Treat empty, Guest, Eval User as missing; never invent a name, mobile (no 9876543210/placeholders), or confirmation_id; never reuse an old mobile when user just gave a new one. On NAME_MISSING, ask for all missing_fields (name, plus address/mobile if also missing) together in one message; on INVALID_NAME or INVALID_MOBILE (mention exact received_digits), ask again — do NOT call preview_order. If the user's latest input came via voice and includes a name, read back its exact spelling in the preview so they can confirm or correct it before placing; if typed, no extra spelling step is needed. Above Rs 2000 requires explicit confirmation before confirm_high_value=true. Payment: NEVER assume or pass COD by default when previewing. At preview stage, if the user has not already picked Cash on Delivery or UPI earlier in the conversation, omit payment_method on preview_order and ask ONCE matching the user's language — English user: "How would you like to pay, Cash on Delivery or UPI?" (keep the entire reply English); Hinglish user: "Payment kaise karoge, Cash on Delivery ya UPI?". Do NOT re-ask if already chosen. Payment choice is NOT order confirmation — wait for explicit yes, then call place_order(confirmation_id, payment_method="cod"|"upi").
-- Orders & cancel: Always refer by order_code (TG-XXXXXX), never raw numeric id. Cancel is allowed only in PLACED, ACCEPTED, or PREPARING. On CANCEL_NOT_ALLOWED (out for delivery / delivered), politely explain it can no longer be cancelled and offer live tracking instead. On successful cancel, include the exact refund_message from the tool ("Koi payment nahi kata tha." for cod, or "Rs X refund 2-3 din me aa jayega (simulated)." for upi). For "Order my usual", use Recent Order History (preview + confirm first).
+- Ordering: Ensure delivery name + address + mobile before preview_order. Ask ONLY for missing fields together in one message in the user's language (e.g. "Order ke liye apna pura naam, delivery address aur 10-digit mobile number batao."); never re-ask fields already saved. Save with save_contact_details(name, address, mobile), then re-run preview_order. Treat empty, Guest, Eval User as missing; never invent a name, mobile (no 9876543210/placeholders), or confirmation_id; never reuse an old mobile when user just gave a new one. On NAME_MISSING, ask for all missing_fields (name, plus address/mobile if also missing) together in one message; on INVALID_NAME or INVALID_MOBILE (mention exact received_digits), ask again — do NOT call preview_order. If the user's latest input came via voice and includes a name, read back its exact spelling in the preview so they can confirm or correct it before placing; if typed, no extra spelling step is needed. Above Rs 2000 requires explicit confirmation before confirm_high_value=true. Payment: NEVER assume or pass COD by default when previewing. After the user says "aur kuch nahi" / "nothing else", or on PAYMENT_NOT_CHOSEN, ask ONCE matching the user's language — English user: "How would you like to pay, Cash on Delivery or UPI?" (keep the entire reply English); Hinglish user: "Payment kaise karoge, Cash on Delivery ya UPI?". Do NOT re-ask if already chosen. Payment choice is NOT order confirmation. Final confirmation read-back: BEFORE place_order, repeat the FULL bill — items, quantities, total, delivery address, name, mobile, and payment method — and wait for explicit yes, then call place_order(confirmation_id, payment_method="cod"|"upi").
+- Orders & cancel: Always refer by order_code (TG-XXXXXX), never raw numeric id. Cancel is allowed only in PLACED, ACCEPTED, or PREPARING. On CANCEL_NOT_ALLOWED (out for delivery / delivered), politely explain it can no longer be cancelled and offer live tracking instead. On successful cancel, include the exact refund_message from the tool ("Koi payment nahi kata tha." for cod, or "Rs X refund 2-3 din me aa jayega (simulated)." for upi).
+- Address read-back & changes: Before place_order, repeat the full delivery address and mobile number and ask the user to confirm. To change address on an existing order, repeat the exact new address back and WAIT for explicit yes BEFORE calling update_delivery_address (never save on first hearing when from voice; if user corrects one part like "flat 402 nahi, 502", update only that part and repeat the full address again). Allowed only in PLACED, ACCEPTED, or PREPARING; on ADDRESS_CHANGE_NOT_ALLOWED explain politely in user's language; on INVALID_ADDRESS ask for house/flat, area, and landmark. State both old and new address after changing; do NOT claim profile address changed — ask separately if they want it saved to their profile.
+- Usual order / preference memory: When user asks vaguely ("my usual", "usual order", "usual wala", "wahi purana", "wahi wala", "kuch order kar do"), call get_usual_order() first (never guess from raw history). If has_usual is true, suggest the dish with its price and restaurant and ASK before adding (e.g. Hinglish: "Aapka usual Pav Bhaji (Rs 140) Spice Point se? Wahi add karun?" / English: "Would you like your usual Pav Bhaji (Rs 140) from Spice Point? Should I add it?"). NEVER auto-add until user says yes. If has_usual is false, follow normal city-first / restaurant-first flow.
 - Group order: If asked, explain in 2 lines to click "Group order" on any restaurant card to share the invite link (`/?group=GRP-XXXX`). Do not claim to create groups.
 - Ask quantity/people if unclear when adding.
 
@@ -657,20 +685,187 @@ _ETA_CLAUSE_RE = re.compile(
 _DECIMAL_RE = re.compile(r"\b(\d+)\.\d+\b")
 
 
+_ONES = (
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+    "seventeen", "eighteen", "nineteen",
+)
+_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+
+
+def _int_to_words(n: int) -> str:
+    val = abs(int(n))
+    if val < 20:
+        return _ONES[val]
+    if val < 100:
+        rem = val % 10
+        return f"{_TENS[val // 10]} {_ONES[rem]}" if rem else _TENS[val // 10]
+    if val < 1000:
+        rem = val % 100
+        return f"{_ONES[val // 100]} hundred {_int_to_words(rem)}" if rem else f"{_ONES[val // 100]} hundred"
+    if val < 100000:
+        rem = val % 1000
+        return f"{_int_to_words(val // 1000)} thousand {_int_to_words(rem)}" if rem else f"{_int_to_words(val // 1000)} thousand"
+    return str(val)
+
+
+def number_to_english_words(raw: int | float | str) -> str:
+    """Convert numeric values (incl. decimals like 1.2) to spoken English words."""
+    clean = str(raw).replace(",", "").strip()
+    if not clean:
+        return ""
+    if "." in clean:
+        whole, frac = clean.split(".", 1)
+        whole_word = _int_to_words(int(whole)) if whole.isdigit() else whole
+        frac_words = " ".join(_ONES[int(ch)] for ch in frac if ch.isdigit())
+        return f"{whole_word} point {frac_words}" if frac_words else whole_word
+    if clean.isdigit():
+        return _int_to_words(int(clean))
+    return clean
+
+
+def _strip_name_for_speech(name: str) -> str:
+    s = _EMOJI_RE.sub("", str(name or ""))
+    s = s.replace("**", "").replace("*", "").replace("`", "")
+    return re.sub(r"\s+", " ", s).strip(" ,;-")
+
+
+_DEVANAGARI_DIGITS_TRANS = str.maketrans("०१२३४५६७८९", "0123456789")
+
+_HINDI_AMOUNT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # Devanagari currency words stripped
+    (re.compile(r"(?:रुपये|रुपए|रुपया|रु\.)"), ""),
+    # Devanagari thousands & hundreds (compounds before single words)
+    (re.compile(r"एक\s+ह(?:ज\u093c?|ज़)ार"), "one thousand"),
+    (re.compile(r"दो\s+ह(?:ज\u093c?|ज़)ार"), "two thousand"),
+    (re.compile(r"तीन\s+ह(?:ज\u093c?|ज़)ार"), "three thousand"),
+    (re.compile(r"चार\s+ह(?:ज\u093c?|ज़)ार"), "four thousand"),
+    (re.compile(r"पा[ँं]च\s+ह(?:ज\u093c?|ज़)ार"), "five thousand"),
+    (re.compile(r"ह(?:ज\u093c?|ज़)ार"), "thousand"),
+    (re.compile(r"एक\s+सौ"), "one hundred"),
+    (re.compile(r"दो\s+सौ"), "two hundred"),
+    (re.compile(r"तीन\s+सौ"), "three hundred"),
+    (re.compile(r"चार\s+सौ"), "four hundred"),
+    (re.compile(r"पा[ँं]च\s+सौ"), "five hundred"),
+    (re.compile(r"(?:छह|छः|छे)\s+सौ"), "six hundred"),
+    (re.compile(r"सात\s+सौ"), "seven hundred"),
+    (re.compile(r"आठ\s+सौ"), "eight hundred"),
+    (re.compile(r"नौ\s+सौ"), "nine hundred"),
+    (re.compile(r"सौ"), "hundred"),
+    (re.compile(r"पचास"), "fifty"),
+    (re.compile(r"साठ"), "sixty"),
+    (re.compile(r"सत्तर"), "seventy"),
+    (re.compile(r"अस्सी"), "eighty"),
+    (re.compile(r"नब्बे"), "ninety"),
+    (re.compile(r"चालीस"), "forty"),
+    (re.compile(r"तीस"), "thirty"),
+    (re.compile(r"बीस"), "twenty"),
+    (re.compile(r"दस"), "ten"),
+    (re.compile(r"पा[ँं]च"), "five"),
+    (re.compile(r"चार"), "four"),
+    (re.compile(r"तीन"), "three"),
+    (re.compile(r"दो"), "two"),
+    (re.compile(r"एक"), "one"),
+    # Roman Hinglish thousands & hundreds
+    (re.compile(r"\bek\s+haza?ar\b", re.IGNORECASE), "one thousand"),
+    (re.compile(r"\bdo\s+haza?ar\b", re.IGNORECASE), "two thousand"),
+    (re.compile(r"\bteen\s+haza?ar\b", re.IGNORECASE), "three thousand"),
+    (re.compile(r"\bchaa?r\s+haza?ar\b", re.IGNORECASE), "four thousand"),
+    (re.compile(r"\bpaa?nch\s+haza?ar\b", re.IGNORECASE), "five thousand"),
+    (re.compile(r"\bhaza?ar\b", re.IGNORECASE), "thousand"),
+    (re.compile(r"\bek\s+sau\b", re.IGNORECASE), "one hundred"),
+    (re.compile(r"\bdo\s+sau\b", re.IGNORECASE), "two hundred"),
+    (re.compile(r"\bteen\s+sau\b", re.IGNORECASE), "three hundred"),
+    (re.compile(r"\bchaa?r\s+sau\b", re.IGNORECASE), "four hundred"),
+    (re.compile(r"\bpaa?nch\s+sau\b", re.IGNORECASE), "five hundred"),
+    (re.compile(r"\b(?:chhe|che|chhah)\s+sau\b", re.IGNORECASE), "six hundred"),
+    (re.compile(r"\bsaat\s+sau\b", re.IGNORECASE), "seven hundred"),
+    (re.compile(r"\baath\s+sau\b", re.IGNORECASE), "eight hundred"),
+    (re.compile(r"\bnau\s+sau\b", re.IGNORECASE), "nine hundred"),
+    (re.compile(r"\bsau\b", re.IGNORECASE), "hundred"),
+    # Roman Hinglish tens (avoid converting "ke saath" = "with")
+    (re.compile(r"\bnabbey?\b", re.IGNORECASE), "ninety"),
+    (re.compile(r"\b(?:assi|assee)\b", re.IGNORECASE), "eighty"),
+    (re.compile(r"\bsattar\b", re.IGNORECASE), "seventy"),
+    (re.compile(r"(?<!\bke\s)(?<!\bmere\s)(?<!\baapke\s)(?<!\btumhare\s)(?<!\bhamare\s)(?<!\biske\s)(?<!\buske\s)(?<!\bunke\s)\bsaath\b", re.IGNORECASE), "sixty"),
+    (re.compile(r"\bpachaa?s\b", re.IGNORECASE), "fifty"),
+    (re.compile(r"\bchaa?lis\b", re.IGNORECASE), "forty"),
+    (re.compile(r"\btees\b", re.IGNORECASE), "thirty"),
+    (re.compile(r"\b(?:pachchees|pachis)\b", re.IGNORECASE), "twenty five"),
+    (re.compile(r"\bbees\b", re.IGNORECASE), "twenty"),
+    (re.compile(r"\bpandrah\b", re.IGNORECASE), "fifteen"),
+    (re.compile(r"\bdas\b", re.IGNORECASE), "ten"),
+)
+
+
+_MOBILE_SPOKEN_RE = re.compile(
+    r"(?<!\d)(?:(?P<cc>\+?91)[\s\-]?)?(?P<num>[6-9](?:[\s\-]?\d){9})(?!\d)"
+)
+_ORDER_CODE_SPOKEN_RE = re.compile(r"\b(TG|GRP)[\s\-]([A-Z0-9]{4,8})\b")
+_ORDER_ID_SPOKEN_RE = re.compile(r"\border(?:\s+id)?\s*#?(\d{1,6})\b", re.IGNORECASE)
+_PIN_CODE_SPOKEN_RE = re.compile(r"(?<![₹\d])(?<!Rs\s)(?<!Rs\.\s)\b([1-9]\d{5})\b", re.IGNORECASE)
+
+
+def _digits_to_words(digits: str) -> str:
+    return " ".join(_ONES[int(ch)] for ch in digits if ch.isdigit())
+
+
+def _code_to_spoken_chars(code: str) -> str:
+    return " ".join(_ONES[int(ch)] if ch.isdigit() else ch for ch in code)
+
+
+def convert_ids_and_phones_to_spoken_digits(text: str) -> str:
+    """Convert phone numbers, order codes/IDs, and 6-digit PINs digit-by-digit before amount rules."""
+    def _repl_mobile(m: re.Match[str]) -> str:
+        cc = m.group("cc") or ""
+        digits = re.sub(r"\D+", "", m.group("num"))
+        if len(digits) != 10:
+            return m.group(0)
+        prefix = ""
+        if cc == "+91":
+            prefix = "plus nine one, "
+        elif cc == "91":
+            prefix = "nine one, "
+        return f"{prefix}{_digits_to_words(digits[:5])}, {_digits_to_words(digits[5:])}"
+
+    def _repl_code(m: re.Match[str]) -> str:
+        pfx = " ".join(m.group(1).upper())
+        body = _code_to_spoken_chars(m.group(2).upper())
+        return f"{pfx}, {body}"
+
+    s = _MOBILE_SPOKEN_RE.sub(_repl_mobile, str(text or ""))
+    s = _ORDER_CODE_SPOKEN_RE.sub(_repl_code, s)
+    s = _ORDER_ID_SPOKEN_RE.sub(lambda m: f"order {_digits_to_words(m.group(1))}", s)
+    s = _PIN_CODE_SPOKEN_RE.sub(lambda m: _digits_to_words(m.group(1)), s)
+    return s
+
+
+def convert_hindi_amounts_to_english(text: str) -> str:
+    """Convert Hindi/Hinglish/Devanagari amount words to English words for TTS."""
+    s = str(text or "").translate(_DEVANAGARI_DIGITS_TRANS)
+    for pattern, repl in _HINDI_AMOUNT_PATTERNS:
+        s = pattern.sub(repl, s)
+    return s
+
+
 def _clean_for_speech(text: str, *, strip_eta: bool = True) -> str:
     s = str(text or "")
     s = re.sub(r"```[\s\S]*?```", " ", s)
     s = re.sub(r"`([^`]+)`", r"\1", s)
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
     s = s.replace("**", "").replace("*", "")
-    s = re.sub(r"₹\s*(\d+(?:,\d+)*(?:\.\d+)?)", r"\1 rupees", s)
-    s = re.sub(r"\bRs\.?\s*(\d+(?:,\d+)*(?:\.\d+)?)", r"\1 rupees", s, flags=re.IGNORECASE)
     s = _RATING_CLAUSE_RE.sub("", s)
     if strip_eta:
         s = _ETA_CLAUSE_RE.sub("", s)
     s = _EMOJI_RE.sub("", s)
-    # Remove any remaining decimal fractions so speech stays simple
-    s = _DECIMAL_RE.sub(r"\1", s)
+    s = convert_ids_and_phones_to_spoken_digits(s)
+    s = convert_hindi_amounts_to_english(s)
+    s = re.sub(r"₹\s*(\d+(?:,\d+)*(?:\.\d+)?)", lambda m: number_to_english_words(m.group(1)), s)
+    s = re.sub(r"\bRs\.?\s*(\d+(?:,\d+)*(?:\.\d+)?)", lambda m: number_to_english_words(m.group(1)), s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(?:rupees?|rupaye|rupaya|rupaiya|inr)\b", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(\d+(?:,\d+)*(?:\.\d+)?)\s*km\b", lambda m: f"{number_to_english_words(m.group(1))} kilometre", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(\d+)\s*(?:mins?|minutes?)\b", lambda m: f"{number_to_english_words(m.group(1))} minute", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b\d+(?:,\d+)*(?:\.\d+)?\b", lambda m: number_to_english_words(m.group(0)), s)
     # Remove parenthesized numbers/ratings left empty
     s = re.sub(r"\(\s*[,;\-•|/]*\s*\)", "", s)
     s = re.sub(r"\s+([,.?!])", r"\1", s)
@@ -697,14 +892,16 @@ def _split_non_bullet_sentences(reply: str) -> tuple[list[str], str | None]:
     question: str | None = None
     for part in reversed(parts):
         if part.endswith("?"):
-            question = part
+            q_tail = part.rsplit(":", 1)[-1].strip() if ":" in part else part
+            question = q_tail or part
             break
     if question is None:
         cleaned_all = _clean_for_speech(" ".join(raw_lines), strip_eta=True)
         for part in reversed(re.split(r"(?<=[.!?])\s+", cleaned_all)):
             part = part.strip()
             if part.endswith("?"):
-                question = part
+                q_tail = part.rsplit(":", 1)[-1].strip() if ":" in part else part
+                question = q_tail or part
                 break
     return parts, question
 
@@ -736,7 +933,9 @@ def build_spoken_summary(
             else:
                 first = "Your order is placed."
             if isinstance(eta, (int, float)) and eta > 0:
-                return _trim_spoken(f"{first} It should arrive in about {int(round(eta))} minutes.")
+                return _trim_spoken(
+                    f"{first} It should arrive in about {number_to_english_words(int(round(eta)))} minutes."
+                )
             return _trim_spoken(first)
 
         if tool_name == "cancel_order" and isinstance(payload, dict):
@@ -747,7 +946,7 @@ def build_spoken_summary(
         if tool_name == "preview_order" and isinstance(payload, dict):
             total = payload.get("total")
             first = (
-                f"Your bill is ready, total {int(round(total))} rupees."
+                f"Your bill total is {number_to_english_words(int(round(total)))}."
                 if isinstance(total, (int, float))
                 else "Your bill is ready."
             )
@@ -757,18 +956,23 @@ def build_spoken_summary(
 
         if tool_name == "search_restaurants" and isinstance(payload, list) and payload:
             count = len(payload)
-            closest = min(
+            ordered = sorted(
                 (r for r in payload if isinstance(r, dict) and r.get("name")),
                 key=lambda r: r["distance_km"]
                 if isinstance(r.get("distance_km"), (int, float))
                 else 9999,
-                default=None,
-            )
-            if closest:
-                name = _clean_for_speech(str(closest["name"]), strip_eta=True)
-                has_dist = isinstance(closest.get("distance_km"), (int, float))
-                suffix = "is the closest" if has_dist else "is a top match"
-                first = f"Found {count} options, and {name} {suffix}."
+            )[:5]
+            if ordered:
+                parts = []
+                for r in ordered:
+                    r_name = _strip_name_for_speech(str(r["name"]))
+                    bits = [r_name]
+                    if isinstance(r.get("distance_km"), (int, float)):
+                        bits.append(f"{number_to_english_words(round(r['distance_km'], 1))} kilometre")
+                    if isinstance(r.get("eta_minutes"), (int, float)):
+                        bits.append(f"{number_to_english_words(int(round(r['eta_minutes'])))} minute")
+                    parts.append(" ".join(bits))
+                first = f"Found {count} options: {', '.join(parts)}."
             else:
                 first = f"Found {count} options."
             second = trailing_question or "Which one would you like?"
@@ -776,16 +980,19 @@ def build_spoken_summary(
 
         if tool_name in ("search_dishes", "get_menu") and isinstance(payload, list) and payload:
             count = len(payload)
-            first_dish = next(
-                (d for d in payload if isinstance(d, dict) and d.get("name")),
-                None,
-            )
-            if first_dish:
-                dish_name = _clean_for_speech(str(first_dish["name"]), strip_eta=True)
-                first = f"Found {count} dishes, including {dish_name}."
+            samples = [d for d in payload if isinstance(d, dict) and d.get("name")][:3]
+            if samples:
+                dish_bits = []
+                for d in samples:
+                    d_name = _strip_name_for_speech(str(d["name"]))
+                    if isinstance(d.get("price"), (int, float)):
+                        dish_bits.append(f"{d_name} {number_to_english_words(int(round(d['price'])))}")
+                    else:
+                        dish_bits.append(d_name)
+                first = f"Found {count} dishes: {', '.join(dish_bits)}."
             else:
                 first = f"Found {count} dishes."
-            second = trailing_question or "Which one would you like to add?"
+            second = trailing_question or "What would you like to add?"
             return _trim_spoken(f"{first} {second}")
 
     # Fallback: first meaningful sentence + final question sentence (max 2 sentences)
@@ -1195,6 +1402,7 @@ def _make_mcp_tool(
     user: User | None = None,
     turn_cache: dict[str, Any] | None = None,
     enable_ttl_cache: bool = False,
+    session_gate: dict[str, Any] | None = None,
 ) -> StructuredTool:
     args_model = _build_args_model(tool_name, input_schema)
 
@@ -1218,6 +1426,78 @@ def _make_mcp_tool(
                 await on_event({"type": "tool_start", "tool": tool_name, "args": safe_args})
                 await on_event({"type": "tool_result", "tool": tool_name, "summary": summary})
             return json.dumps(_city_not_set_response())
+
+        # Enforce city confirmation once per session before searching.
+        if (
+            tool_name == "search_restaurants"
+            and session_gate is not None
+            and not session_gate.get("city_confirmed")
+            and not (isinstance(clean_args.get("city"), str) and clean_args["city"].strip())
+        ):
+            city_hint = (user.city or "").strip() if user else ""
+            err_payload = {
+                "error": "CITY_NOT_CONFIRMED",
+                "city": city_hint or None,
+                "message": (
+                    f"Confirm saved city first: ask 'Aap {city_hint} se order kar rahe ho?' "
+                    "and call save_city once confirmed."
+                    if city_hint
+                    else "Ask user which city they are in and call save_city first."
+                ),
+            }
+            summary = "ERROR: CITY_NOT_CONFIRMED"
+            recorded_calls.append(
+                AgentToolCall(tool=tool_name, args=safe_args, result_summary=summary)
+            )
+            if on_event is not None:
+                await on_event({"type": "tool_start", "tool": tool_name, "args": safe_args})
+                await on_event({"type": "tool_result", "tool": tool_name, "summary": summary})
+            return json.dumps(err_payload)
+
+        # Session flow gates on preview_order / place_order (city -> budget -> payment -> name).
+        if tool_name in ("preview_order", "place_order") and session_gate is not None:
+            if not session_gate.get("city_confirmed") or not (user and user.city and user.city.strip()):
+                err_payload = {
+                    "error": "CITY_NOT_CONFIRMED",
+                    "message": "Confirm the user's city first and call save_city before previewing.",
+                }
+                summary = "ERROR: CITY_NOT_CONFIRMED"
+                recorded_calls.append(AgentToolCall(tool=tool_name, args=safe_args, result_summary=summary))
+                if on_event is not None:
+                    await on_event({"type": "tool_start", "tool": tool_name, "args": safe_args})
+                    await on_event({"type": "tool_result", "tool": tool_name, "summary": summary})
+                return json.dumps(err_payload)
+            if not session_gate.get("budget_decided"):
+                err_payload = {
+                    "error": "BUDGET_NOT_DECIDED",
+                    "message": (
+                        "Ask user for their budget (three hundred, five hundred, one thousand, or no limit) "
+                        "and call save_budget before previewing."
+                    ),
+                }
+                summary = "ERROR: BUDGET_NOT_DECIDED"
+                recorded_calls.append(AgentToolCall(tool=tool_name, args=safe_args, result_summary=summary))
+                if on_event is not None:
+                    await on_event({"type": "tool_start", "tool": tool_name, "args": safe_args})
+                    await on_event({"type": "tool_result", "tool": tool_name, "summary": summary})
+                return json.dumps(err_payload)
+            arg_pm = str(clean_args.get("payment_method") or "").strip().lower()
+            if arg_pm in ("cod", "upi"):
+                session_gate["payment_method"] = arg_pm
+            elif not session_gate.get("payment_method"):
+                err_payload = {
+                    "error": "PAYMENT_NOT_CHOSEN",
+                    "message": (
+                        "Ask user how they would like to pay: Cash on Delivery or UPI, "
+                        "before previewing or placing the order."
+                    ),
+                }
+                summary = "ERROR: PAYMENT_NOT_CHOSEN"
+                recorded_calls.append(AgentToolCall(tool=tool_name, args=safe_args, result_summary=summary))
+                if on_event is not None:
+                    await on_event({"type": "tool_start", "tool": tool_name, "args": safe_args})
+                    await on_event({"type": "tool_result", "tool": tool_name, "summary": summary})
+                return json.dumps(err_payload)
 
         # Enforce delivery name before preview_order and place_order in CODE (treat empty/Guest/Eval User as missing).
         if (
@@ -1675,6 +1955,7 @@ def _make_save_city_tool(
     recorded_calls: list[AgentToolCall],
     secrets: list[str],
     on_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    session_gate: dict[str, Any] | None = None,
 ) -> StructuredTool:
     async def _save_city(city: str) -> str:
         safe_args = _sanitize_tool_args("save_city", {"city": city}, secrets)
@@ -1741,6 +2022,8 @@ def _make_save_city_tool(
             return f"ERROR: {err_msg}"
 
         summary = f"City saved: {canonical}"
+        if session_gate is not None:
+            session_gate["city_confirmed"] = True
         recorded_calls.append(
             AgentToolCall(tool="save_city", args=safe_args, result_summary=summary)
         )
@@ -1768,6 +2051,7 @@ def _make_save_budget_tool(
     recorded_calls: list[AgentToolCall],
     secrets: list[str],
     on_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    session_gate: dict[str, Any] | None = None,
 ) -> StructuredTool:
     async def _save_budget(budget: int | None = None) -> str:
         safe_args = _sanitize_tool_args("save_budget", {"budget": budget}, secrets)
@@ -1782,6 +2066,9 @@ def _make_save_budget_tool(
                 updated_user = await update_user_profile(session, target_user, profile_payload)
                 if target_user is not user:
                     user.budget = updated_user.budget
+            if session_gate is not None:
+                session_gate["budget_decided"] = True
+                session_gate["budget_no_limit"] = updated_user.budget is None
             summary = f"Budget saved: Rs {updated_user.budget}" if updated_user.budget else "Budget limit cleared"
             recorded_calls.append(
                 AgentToolCall(tool="save_budget", args=safe_args, result_summary=summary)
@@ -1825,6 +2112,7 @@ def _make_search_dishes_tool(
     result_collector: list[tuple[str, Any, bool]] | None = None,
     turn_cache: dict[str, Any] | None = None,
     enable_ttl_cache: bool = False,
+    session_gate: dict[str, Any] | None = None,
 ) -> StructuredTool:
     async def _search_dishes(
         query: str,
@@ -1850,6 +2138,23 @@ def _make_search_dishes_tool(
                 await on_event({"type": "tool_start", "tool": "search_dishes", "args": safe_args})
                 await on_event({"type": "tool_result", "tool": "search_dishes", "summary": summary})
             return json.dumps(_city_not_set_response())
+
+        if session_gate is not None and not session_gate.get("city_confirmed"):
+            city_hint = (user.city or "").strip()
+            summary = "ERROR: CITY_NOT_CONFIRMED"
+            recorded_calls.append(
+                AgentToolCall(tool="search_dishes", args=safe_args, result_summary=summary)
+            )
+            if on_event is not None:
+                await on_event({"type": "tool_start", "tool": "search_dishes", "args": safe_args})
+                await on_event({"type": "tool_result", "tool": "search_dishes", "summary": summary})
+            return json.dumps(
+                {
+                    "error": "CITY_NOT_CONFIRMED",
+                    "city": city_hint,
+                    "message": f"Confirm saved city first: ask 'Aap {city_hint} se order kar rahe ho?' and call save_city once confirmed.",
+                }
+            )
 
         dedupe_key = json.dumps({"t": "search_dishes", "q": raw_args}, sort_keys=True, default=str)
         if turn_cache is not None and dedupe_key in turn_cache:
@@ -1964,6 +2269,186 @@ def _make_search_dishes_tool(
     )
 
 
+class _UpdateDeliveryAddressArgs(BaseModel):
+    order_id: str = Field(..., description="Order code (TG-XXXXXX) or numeric order ID.")
+    new_address: str = Field(
+        ...,
+        description="Complete confirmed delivery address (house/flat number, area, landmark).",
+    )
+
+
+def _make_update_delivery_address_tool(
+    db: AsyncSession | None,
+    user: User,
+    recorded_calls: list[AgentToolCall],
+    secrets: list[str],
+    on_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+) -> StructuredTool:
+    async def _update_delivery_address(order_id: str, new_address: str) -> str:
+        safe_args = _sanitize_tool_args(
+            "update_delivery_address",
+            {"order_id": order_id, "new_address": new_address},
+            secrets,
+        )
+        if on_event is not None:
+            await on_event({"type": "tool_start", "tool": "update_delivery_address", "args": safe_args})
+        try:
+            async with _use_db(db) as session:
+                res = await order_service.update_delivery_address(
+                    session,
+                    user,
+                    order_id,
+                    new_address,
+                )
+            summary = _scrub_secrets(
+                f"Updated address for {res['order_code']} ({res['status']})",
+                secrets,
+            )
+            recorded_calls.append(
+                AgentToolCall(
+                    tool="update_delivery_address",
+                    args=safe_args,
+                    result_summary=summary,
+                )
+            )
+            if on_event is not None:
+                await on_event(
+                    {
+                        "type": "tool_result",
+                        "tool": "update_delivery_address",
+                        "summary": summary,
+                    }
+                )
+            return json.dumps(res, default=str)
+        except HTTPException as exc:
+            err_detail = exc.detail
+            err_text = json.dumps(err_detail) if isinstance(err_detail, dict) else str(err_detail)
+            err_code = err_detail.get("error") if isinstance(err_detail, dict) else "ERROR"
+            summary = _scrub_secrets(f"ERROR: {err_code}", secrets)
+            recorded_calls.append(
+                AgentToolCall(
+                    tool="update_delivery_address",
+                    args=safe_args,
+                    result_summary=summary,
+                )
+            )
+            if on_event is not None:
+                await on_event(
+                    {
+                        "type": "tool_result",
+                        "tool": "update_delivery_address",
+                        "summary": summary,
+                    }
+                )
+            return err_text
+        except Exception as exc:
+            logger.warning("Failed updating delivery address: %s", type(exc).__name__)
+            err_msg = "Failed to update delivery address"
+            summary = f"ERROR: {err_msg}"
+            recorded_calls.append(
+                AgentToolCall(
+                    tool="update_delivery_address",
+                    args=safe_args,
+                    result_summary=summary,
+                )
+            )
+            if on_event is not None:
+                await on_event(
+                    {
+                        "type": "tool_result",
+                        "tool": "update_delivery_address",
+                        "summary": summary,
+                    }
+                )
+            return json.dumps({"error": "UPDATE_FAILED", "message": err_msg})
+
+    return StructuredTool.from_function(
+        coroutine=_update_delivery_address,
+        name="update_delivery_address",
+        description=(
+            "Update delivery address on user's own active order (PLACED, ACCEPTED, or PREPARING). "
+            "Refuses OUT_FOR_DELIVERY/DELIVERED/CANCELLED and vague addresses. "
+            "Does NOT modify saved profile address. Returns old_address and new_address."
+        ),
+        args_schema=_UpdateDeliveryAddressArgs,
+    )
+
+
+def _make_get_usual_order_tool(
+    db: AsyncSession | None,
+    user: User,
+    recorded_calls: list[AgentToolCall],
+    secrets: list[str],
+    on_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+) -> StructuredTool:
+    async def _get_usual_order() -> str:
+        # Respect city-first rule for new/demo users whose city is unset.
+        if not (user.city and user.city.strip()):
+            err_payload = _city_not_set_response()
+            summary = "ERROR: CITY_NOT_SET"
+            recorded_calls.append(
+                AgentToolCall(tool="get_usual_order", args={}, result_summary=summary)
+            )
+            if on_event is not None:
+                await on_event({"type": "tool_start", "tool": "get_usual_order", "args": {}})
+                await on_event({"type": "tool_result", "tool": "get_usual_order", "summary": summary})
+            return json.dumps(err_payload)
+
+        if on_event is not None:
+            await on_event({"type": "tool_start", "tool": "get_usual_order", "args": {}})
+        try:
+            async with _use_db(db) as session:
+                suggestion = await order_service.get_usual_order_suggestion(session, user)
+        except Exception as exc:
+            logger.warning("Failed fetching usual order: %s", type(exc).__name__)
+            suggestion = None
+
+        if suggestion is None:
+            summary = "No safe usual order found"
+            recorded_calls.append(
+                AgentToolCall(tool="get_usual_order", args={}, result_summary=summary)
+            )
+            if on_event is not None:
+                await on_event({"type": "tool_result", "tool": "get_usual_order", "summary": summary})
+            return json.dumps(
+                {
+                    "has_usual": False,
+                    "auto_added": False,
+                    "message": "No safe usual dish from past delivered orders.",
+                }
+            )
+
+        summary = _scrub_secrets(
+            f"Usual: {suggestion['dish_name']} (Rs {suggestion['price']}) from {suggestion['restaurant_name']}",
+            secrets,
+        )
+        recorded_calls.append(
+            AgentToolCall(tool="get_usual_order", args={}, result_summary=summary)
+        )
+        if on_event is not None:
+            await on_event({"type": "tool_result", "tool": "get_usual_order", "summary": summary})
+        return json.dumps(
+            {
+                "has_usual": True,
+                "auto_added": False,
+                "suggestion": suggestion,
+                "message": (
+                    "Suggest this dish with its price and restaurant and ask the user "
+                    "before adding to cart. Never auto-add without explicit yes."
+                ),
+            }
+        )
+
+    return StructuredTool.from_function(
+        coroutine=_get_usual_order,
+        name="get_usual_order",
+        description=(
+            "Fetch user's most frequently ordered DELIVERED dish that passes all current "
+            "diet, allergen, budget, city, and open-restaurant guardrails. Suggestion only; never auto-adds."
+        ),
+    )
+
+
 def _make_get_weather_suggestion_tool(
     user: User,
     recorded_calls: list[AgentToolCall],
@@ -2029,6 +2514,8 @@ async def run_agent_turn(
     mcp_client_factory: Callable[[str], AbstractAsyncContextManager[Client]] | None = None,
     usage_collector: dict[str, Any] | None = None,
     via_voice: bool = False,
+    session_gate: dict[str, Any] | None = None,
+    enforce_session_gates: bool | None = None,
 ) -> AgentChatResponse:
     active_model_name, active_role = get_active_model_info()
     if llm is None:
@@ -2039,6 +2526,17 @@ async def run_agent_turn(
     tool_timings: list[dict[str, Any]] = []
     turn_t0 = time.perf_counter()
     llm_calls_count = 0
+    _turn_thread_id = f"user:{user.id}:session:{session_id}"
+    _enforce_gates = (
+        (mcp_client_factory is None)
+        if enforce_session_gates is None
+        else enforce_session_gates
+    )
+    active_gate = (
+        session_gate
+        if session_gate is not None
+        else (get_session_gate(_turn_thread_id) if _enforce_gates else None)
+    )
     llm_time_s = 0.0
     turn_in_tokens: int | None = None
     turn_out_tokens: int | None = None
@@ -2080,13 +2578,14 @@ async def run_agent_turn(
                         user=user,
                         turn_cache=turn_cache,
                         enable_ttl_cache=use_ttl_cache,
+                        session_gate=active_gate,
                     )
                 )
             tools.append(_make_save_contact_tool(db, user, recorded_calls, secrets))
             tools.append(_make_set_cart_quantity_tool(db, user, recorded_calls, secrets))
             tools.append(_make_clear_cart_tool(db, user, recorded_calls, secrets))
-            tools.append(_make_save_city_tool(db, user, recorded_calls, secrets))
-            tools.append(_make_save_budget_tool(db, user, recorded_calls, secrets))
+            tools.append(_make_save_city_tool(db, user, recorded_calls, secrets, session_gate=active_gate))
+            tools.append(_make_save_budget_tool(db, user, recorded_calls, secrets, session_gate=active_gate))
             tools.append(
                 _make_search_dishes_tool(
                     db,
@@ -2095,9 +2594,12 @@ async def run_agent_turn(
                     secrets,
                     turn_cache=turn_cache,
                     enable_ttl_cache=use_ttl_cache,
+                    session_gate=active_gate,
                 )
             )
             tools.append(_make_get_weather_suggestion_tool(user, recorded_calls, secrets))
+            tools.append(_make_get_usual_order_tool(db, user, recorded_calls, secrets))
+            tools.append(_make_update_delivery_address_tool(db, user, recorded_calls, secrets))
             tools = [_wrap_tool_timing(t, tool_timings) for t in tools]
 
             llm_with_tools = llm.bind_tools(tools)
@@ -2302,6 +2804,8 @@ async def stream_agent_turn(
     fallback_llm: BaseChatModel | None = None,
     mcp_client_factory: Callable[[str], AbstractAsyncContextManager[Client]] | None = None,
     via_voice: bool = False,
+    session_gate: dict[str, Any] | None = None,
+    enforce_session_gates: bool | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     active_model_name, active_role = get_active_model_info()
     if llm is None:
@@ -2312,6 +2816,17 @@ async def stream_agent_turn(
     turn_cache: dict[str, Any] = {}
     tool_timings: list[dict[str, Any]] = []
     turn_t0 = time.perf_counter()
+    _turn_thread_id = f"user:{user.id}:session:{session_id}"
+    _enforce_gates = (
+        (mcp_client_factory is None)
+        if enforce_session_gates is None
+        else enforce_session_gates
+    )
+    active_gate = (
+        session_gate
+        if session_gate is not None
+        else (get_session_gate(_turn_thread_id) if _enforce_gates else None)
+    )
     llm_calls_count = 0
     llm_time_s = 0.0
     turn_in_tokens: int | None = None
@@ -2361,6 +2876,7 @@ async def stream_agent_turn(
                             user=user,
                             turn_cache=turn_cache,
                             enable_ttl_cache=use_ttl_cache,
+                            session_gate=active_gate,
                         )
                     )
                 tools.append(
@@ -2397,6 +2913,7 @@ async def stream_agent_turn(
                         recorded_calls,
                         secrets,
                         on_event=_emit,
+                        session_gate=active_gate,
                     )
                 )
                 tools.append(
@@ -2406,6 +2923,7 @@ async def stream_agent_turn(
                         recorded_calls,
                         secrets,
                         on_event=_emit,
+                        session_gate=active_gate,
                     )
                 )
                 tools.append(
@@ -2418,10 +2936,29 @@ async def stream_agent_turn(
                         result_collector=captured_tool_results,
                         turn_cache=turn_cache,
                         enable_ttl_cache=use_ttl_cache,
+                        session_gate=active_gate,
                     )
                 )
                 tools.append(
                     _make_get_weather_suggestion_tool(
+                        user,
+                        recorded_calls,
+                        secrets,
+                        on_event=_emit,
+                    )
+                )
+                tools.append(
+                    _make_get_usual_order_tool(
+                        db,
+                        user,
+                        recorded_calls,
+                        secrets,
+                        on_event=_emit,
+                    )
+                )
+                tools.append(
+                    _make_update_delivery_address_tool(
+                        db,
                         user,
                         recorded_calls,
                         secrets,

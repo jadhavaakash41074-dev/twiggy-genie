@@ -23,7 +23,7 @@ export default function ProfileModal({
   onClose,
 }) {
   const [name, setName] = useState(user.name || "");
-  const [city, setCity] = useState(user.city || "Bengaluru");
+  const [city, setCity] = useState(user.city || "");
   const [diet, setDiet] = useState(user.diet || "veg");
   const [allergens, setAllergens] = useState(user.allergens || []);
   const [budget, setBudget] = useState(user.budget ? String(user.budget) : "");
@@ -50,7 +50,7 @@ export default function ProfileModal({
     try {
       const payload = {
         name: name.trim(),
-        city,
+        city: city || null,
         diet,
         allergens,
         budget: budget ? Number(budget) : null,
@@ -103,6 +103,7 @@ export default function ProfileModal({
                 value={city}
                 onChange={(e) => setCity(e.target.value)}
               >
+                <option value="">Select city</option>
                 {CITIES.map((c) => (
                   <option key={c} value={c}>
                     {c}
