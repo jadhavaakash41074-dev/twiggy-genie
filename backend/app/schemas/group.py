@@ -1,9 +1,9 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
-from app.schemas.order import OrderItemOut
+from app.schemas.order import OrderItemOut, normalize_payment_method
 
 
 class GroupCreateRequest(BaseModel):
@@ -60,6 +60,7 @@ class GroupOrderSummaryOut(BaseModel):
     order_code: str
     status: str
     status_label: str
+    payment_method: str = "cod"
     total: int
     eta_minutes: int
     minutes_remaining: int
@@ -108,6 +109,12 @@ class GroupMemberShareOut(BaseModel):
 class GroupPlaceRequest(BaseModel):
     confirmation_id: str | None = None
     confirm_high_value: bool = False
+    payment_method: str | None = "cod"
+
+    @field_validator("payment_method")
+    @classmethod
+    def validate_payment_method(cls, value: str | None) -> str:
+        return normalize_payment_method(value)
 
 
 class GroupPlacePreviewResponse(BaseModel):
@@ -120,6 +127,7 @@ class GroupPlacePreviewResponse(BaseModel):
     delivery_fee_per_person: int = 0
     grand_total: int
     eta_minutes: int
+    payment_method: str = "cod"
     over_budget: bool
     budget_warning: str | None = None
     allergen_warnings: list[str] = Field(default_factory=list)

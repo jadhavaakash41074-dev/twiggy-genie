@@ -513,28 +513,38 @@ export default function ChatWindow({
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
           placeholder={
-            voice?.listening
-              ? "Listening... speak now!"
-              : "Message Genie... (e.g. Show me veg dosa)"
+            voice?.processing
+              ? "Understanding..."
+              : voice?.listening
+                ? "Listening... speak now!"
+                : "Message Genie... (e.g. Show me veg dosa)"
           }
-          disabled={streaming}
+          disabled={streaming || Boolean(voice?.processing)}
         />
         <button
           type="button"
-          className={`mic-btn ${voice?.listening ? "listening" : ""}`}
-          disabled={streaming}
-          aria-label={voice?.listening ? "Stop listening" : "Start voice input"}
+          className={`mic-btn ${voice?.listening ? "listening" : ""} ${voice?.processing ? "processing" : ""}`}
+          disabled={streaming || Boolean(voice?.processing)}
+          aria-label={
+            voice?.processing
+              ? "Understanding voice input"
+              : voice?.listening
+                ? "Stop listening"
+                : "Start voice input"
+          }
           aria-pressed={Boolean(voice?.listening)}
           title={
-            !voice?.recognitionSupported
-              ? "Voice works in Chrome"
-              : voice?.listening
-                ? "Listening... click to stop"
-                : "Order by voice"
+            voice?.processing
+              ? "Understanding..."
+              : !voice?.recognitionSupported
+                ? "Voice works in Chrome"
+                : voice?.listening
+                  ? "Listening... click to stop"
+                  : "Order by voice"
           }
           onClick={() => voice?.toggleListening?.()}
         >
-          {voice?.listening ? "⏹" : "🎤"}
+          {voice?.processing ? "…" : voice?.listening ? "⏹" : "🎤"}
         </button>
         <button
           type="submit"

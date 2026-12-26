@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { transcribeVoiceApi } from "../api/client.js";
 import { transliterateToRoman } from "../utils/transliterate.js";
+
+const MAX_RECORD_MS = 15000;
+const SILENCE_THRESHOLD = 0.02;
+const SILENCE_STOP_MS = 1600;
 
 const VOICE_PREF_KEY = "twiggy_voice_enabled";
 
@@ -133,8 +138,29 @@ function friendlyRecognitionError(errCode) {
   }
 }
 
-export function useVoice({ onFinalTranscript, onInterimTranscript }) {
-  const recognitionSupported = Boolean(getSpeechRecognitionCtor());
+function getMediaRecorderSupported() {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.MediaRecorder !== "undefined" &&
+    Boolean(navigator?.mediaDevices?.getUserMedia)
+  );
+}
+
+function pickSupportedAudioMime() {
+  if (typeof window === "undefined" || typeof window.MediaRecorder === "undefined") {
+    return "";
+  }
+  const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"];
+  for (const mime of candidates) {
+    if (window.MediaRecorder.isTypeSupported?.(mime)) return mime;
+  }
+  return "";
+}
+
+export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
+  const webSpeechSupported = Boolean(getSpeechRecognitionCtor());
+  const mediaRecorderSupported = getMediaRecorderSupported();
+  const recognitionSupported = mediaRecorderSupported || webSpeechSupported;
   const synthesisSupported =
     typeof window !== "undefined" && "speechSynthesis" in window;
 
@@ -146,6 +172,7 @@ export function useVoice({ onFinalTranscript, onInterimTranscript }) {
     }
   });
   const [listening, setListening] = useState(false);
+  const [processing, setProcessing] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [voiceError, setVoiceError] = useState("");
   const [activeVoiceLabel, setActiveVoiceLabel] = useState(() =>
@@ -153,12 +180,19 @@ export function useVoice({ onFinalTranscript, onInterimTranscript }) {
   );
 
   const recognitionRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const mediaStreamRef = useRef(null);
+  const audioCtxRef = useRef(null);
+  const silenceRafRef = useRef(null);
+  const maxTimerRef = useRef(null);
+  const tokenRef = useRef(token);
   const preferLatnRef = useRef(true);
   const activeUtteranceRef = useRef(null);
   const pendingSpeakTimerRef = useRef(null);
   const finalCallbackRef = useRef(onFinalTranscript);
   const interimCallbackRef = useRef(onInterimTranscript);
 
+  tokenRef.current = token;
   finalCallbackRef.current = onFinalTranscript;
   interimCallbackRef.current = onInterimTranscript;
 
@@ -224,6 +258,33 @@ export function useVoice({ onFinalTranscript, onInterimTranscript }) {
     setSpeaking(false);
   }, [synthesisSupported]);
 
+  const cleanupMediaCapture = useCallback(() => {
+    if (silenceRafRef.current !== null) {
+      cancelAnimationFrame(silenceRafRef.current);
+      silenceRafRef.current = null;
+    }
+    if (maxTimerRef.current !== null) {
+      clearTimeout(maxTimerRef.current);
+      maxTimerRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      try {
+        audioCtxRef.current.close();
+      } catch {
+        // ignore
+      }
+      audioCtxRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      try {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      } catch {
+        // ignore
+      }
+      mediaStreamRef.current = null;
+    }
+  }, []);
+
   const stopListening = useCallback(() => {
     const rec = recognitionRef.current;
     recognitionRef.current = null;
@@ -234,8 +295,22 @@ export function useVoice({ onFinalTranscript, onInterimTranscript }) {
         // ignore
       }
     }
+    const mr = mediaRecorderRef.current;
+    if (mr && mr.state !== "inactive") {
+      try {
+        mr.stop();
+      } catch {
+        cleanupMediaCapture();
+        mediaRecorderRef.current = null;
+      }
+      // Keep listening->false transition cleanly inside onstop so audio uploads!
+      setListening(false);
+      return;
+    }
+    cleanupMediaCapture();
+    mediaRecorderRef.current = null;
     setListening(false);
-  }, []);
+  }, [cleanupMediaCapture]);
 
   const toggleVoiceEnabled = useCallback(() => {
     setVoiceEnabled((prev) => {
@@ -451,16 +526,167 @@ export function useVoice({ onFinalTranscript, onInterimTranscript }) {
     []
   );
 
+  const startGroqRecording = useCallback(async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      const mimeType = pickSupportedAudioMime();
+      const recorder = mimeType
+        ? new window.MediaRecorder(stream, { mimeType })
+        : new window.MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      const chunks = [];
+      const startedAt = Date.now();
+      let hadSpeech = false;
+      let silenceStart = null;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          chunks.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const durationSec = Math.min(15, (Date.now() - startedAt) / 1000);
+        cleanupMediaCapture();
+        mediaRecorderRef.current = null;
+        setListening(false);
+
+        const blob = new Blob(chunks, {
+          type: mimeType || recorder.mimeType || "audio/webm",
+        });
+        if (!blob.size || blob.size < 400) {
+          setVoiceError("Didn't catch that, try again or type.");
+          return;
+        }
+
+        const currentToken = tokenRef.current;
+        if (!currentToken) {
+          if (webSpeechSupported) {
+            startRecognitionWithLang("hi-IN");
+          }
+          return;
+        }
+
+        setProcessing(true);
+        const t0 = performance.now();
+        try {
+          const result = await transcribeVoiceApi(currentToken, blob, durationSec);
+          const elapsedMs = Math.round(performance.now() - t0);
+          console.info(`[Twiggy Voice] Groq Whisper latency: ${elapsedMs}ms`);
+          const roman = transliterateToRoman(String(result?.text || "").trim()).trim();
+          if (!roman) {
+            setVoiceError("Didn't catch that, try again or type.");
+            return;
+          }
+          if (interimCallbackRef.current) interimCallbackRef.current("");
+          if (finalCallbackRef.current) finalCallbackRef.current(roman);
+        } catch (err) {
+          console.warn(
+            "[Twiggy Voice] Groq transcription failed — falling back to browser Web Speech:",
+            err?.message || err
+          );
+          if (webSpeechSupported) {
+            setVoiceError("Switching to browser voice...");
+            startRecognitionWithLang("hi-IN");
+          } else {
+            setVoiceError("Could not process voice input. Please try again or type.");
+          }
+        } finally {
+          setProcessing(false);
+        }
+      };
+
+      recorder.start();
+      setListening(true);
+      setVoiceError("");
+
+      // Hard 15-second max capture cap.
+      maxTimerRef.current = setTimeout(() => {
+        if (mediaRecorderRef.current === recorder && recorder.state !== "inactive") {
+          recorder.stop();
+        }
+      }, MAX_RECORD_MS);
+
+      // Silence detection via Web Audio RMS (auto-stops after speech pauses).
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) {
+        try {
+          const ctx = new AudioCtx();
+          audioCtxRef.current = ctx;
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 1024;
+          source.connect(analyser);
+          const buf = new Float32Array(analyser.fftSize);
+
+          const monitor = () => {
+            if (mediaRecorderRef.current !== recorder || recorder.state === "inactive") {
+              return;
+            }
+            analyser.getFloatTimeDomainData(buf);
+            let sum = 0;
+            for (let i = 0; i < buf.length; i += 1) {
+              sum += buf[i] * buf[i];
+            }
+            const rms = Math.sqrt(sum / buf.length);
+            if (rms > SILENCE_THRESHOLD) {
+              hadSpeech = true;
+              silenceStart = null;
+            } else if (hadSpeech) {
+              if (silenceStart === null) {
+                silenceStart = Date.now();
+              } else if (Date.now() - silenceStart >= SILENCE_STOP_MS) {
+                recorder.stop();
+                return;
+              }
+            }
+            silenceRafRef.current = requestAnimationFrame(monitor);
+          };
+          silenceRafRef.current = requestAnimationFrame(monitor);
+        } catch {
+          // If AudioContext fails, user can still stop by tapping mic or 15s cap.
+        }
+      }
+    } catch (err) {
+      cleanupMediaCapture();
+      mediaRecorderRef.current = null;
+      if (err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError") {
+        setVoiceError("Microphone access is blocked. Please allow it in your browser settings.");
+        return;
+      }
+      if (webSpeechSupported) {
+        startRecognitionWithLang("hi-IN");
+      } else {
+        setVoiceError("Could not start the microphone. Please try again.");
+      }
+    }
+  }, [cleanupMediaCapture, webSpeechSupported, startRecognitionWithLang]);
+
   const startListening = useCallback(() => {
     setVoiceError("");
+    if (processing) return;
     if (!recognitionSupported) {
       setVoiceError("Voice input is supported in Chrome.");
       return;
     }
 
     stopSpeaking();
-    startRecognitionWithLang("hi-IN");
-  }, [recognitionSupported, stopSpeaking, startRecognitionWithLang]);
+    if (mediaRecorderSupported && tokenRef.current) {
+      startGroqRecording();
+    } else {
+      startRecognitionWithLang("hi-IN");
+    }
+  }, [
+    processing,
+    recognitionSupported,
+    mediaRecorderSupported,
+    stopSpeaking,
+    startGroqRecording,
+    startRecognitionWithLang,
+  ]);
 
   const toggleListening = useCallback(() => {
     if (listening) {
@@ -482,6 +708,7 @@ export function useVoice({ onFinalTranscript, onInterimTranscript }) {
     synthesisSupported,
     voiceEnabled,
     listening,
+    processing,
     speaking,
     voiceError,
     activeVoiceLabel,

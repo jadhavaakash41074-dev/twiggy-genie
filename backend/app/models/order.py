@@ -31,6 +31,12 @@ class Order(Base):
         nullable=False,
     )
     status: Mapped[str] = mapped_column(String, nullable=False, default="PLACED")
+    payment_method: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="cod",
+        server_default="cod",
+    )
     total: Mapped[int] = mapped_column(Integer, nullable=False)
     eta_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
     delivery_address: Mapped[str | None] = mapped_column(String, nullable=True)

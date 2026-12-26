@@ -158,11 +158,12 @@ export default function App() {
   const wasStreamingRef = useRef(false);
 
   const voice = useVoice({
+    token,
     onFinalTranscript: (heard) => {
       setInterimText("");
       const corrected = correctVoiceTranscript(heard || "").trim();
       if (corrected && sendMessageRef.current) {
-        sendMessageRef.current(corrected);
+        sendMessageRef.current(corrected, { viaVoice: true });
       }
     },
     onInterimTranscript: (text) => setInterimText(transliterateToRoman(text || "")),

@@ -60,3 +60,6 @@ agent_user_limiter = TokenBucketLimiter(rate_per_minute=20, burst=5)
 # Per-IP limit for POST /api/eval/token: 60/minute with burst 20
 # (generous enough that judge eval suites never get blocked).
 eval_token_ip_limiter = TokenBucketLimiter(rate_per_minute=60, burst=20)
+
+# Per-user limit for POST /api/voice/transcribe: 20/minute with burst 5.
+voice_transcribe_user_limiter = TokenBucketLimiter(rate_per_minute=20, burst=5)

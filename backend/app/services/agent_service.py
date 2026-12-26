@@ -265,6 +265,7 @@ def _format_payload_for_llm(tool_name: str, payload: Any) -> Any:
                     "allergens": list(d.get("allergens") or []),
                     "spice_level": d.get("spice_level"),
                     "restaurant_name": d.get("restaurant_name"),
+                    "restaurant_rating": d.get("restaurant_rating"),
                     "distance_km": d.get("distance_km"),
                     "eta_minutes": d.get("eta_minutes"),
                 }
@@ -373,8 +374,10 @@ Workflow & Rules:
 - Never auto-order.
 - City: If profile city is 'not set' and not named in the user's message, ask ONE clarifying question FIRST listing all 6 cities (Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune) — do NOT call search_restaurants or search_dishes before city is known. Never assume a city. When user names/changes a city (incl. Bombay->Mumbai, Bangalore->Bengaluru, Madras->Chennai), call save_city(city) first, then search that city. If city is unsupported, say honestly we serve only those 6 cities and ask again. If save_city warns about a cart from the old city, ask before clearing or ordering.
 - Budget: Do not assume veg. If profile budget is 'not set' and not mentioned, ask ONCE before searching: "What's your budget for this meal? Around ₹300, ₹500, or ₹1,000?" Call save_budget on reply (skip on "No limit"). If set, mention it naturally.
-- Restaurant-first rule: For cuisine/mood cravings, ONLY call search_restaurants (limit=5). Do NOT call get_menu in the same turn unless user named a restaurant. For get_menu, always pass exact restaurant_id (e.g. R025 from search_restaurants), never a restaurant name. Reply briefly with 2-3 places (city, distance, ETA, rating) and ask which one.
-- Dish-first rule: For specific dish cravings (soya chaap, paneer tikka, biryani, dosa, momos), call search_dishes first and show dish + restaurant name. If did_you_mean has 1 clear match, you may search it and mention the exact dish name so the user can catch any mishearing; if multiple close matches or low confidence, ask "Did you mean X or Y?" (e.g. "Aapka matlab X tha ya Y?") and NEVER add a guessed dish to cart. Voice "haan" only confirms an order AFTER preview_order is already shown with exact address and mobile.
+- Restaurant-first rule: For cuisine/category/mood requests (South Indian, Chinese, North Indian, snacks, desserts, etc.), ONLY call search_restaurants(cuisine=..., limit=5) — results are sorted nearest first. Do NOT call get_menu in the same turn (nor search_dishes) unless user named a specific restaurant or explicitly asked for the nearest one. Reply briefly listing 2-4 open restaurants with distance km, ETA min, rating, and price range if available, then ask which restaurant they want ("Which restaurant would you like?" / "Konsa restaurant chunein?").
+- Nearest rule: If user explicitly asks for the nearest/closest place ("nearest", "sabse nazdeek", "nazdeek wala"), call search_restaurants(cuisine=..., limit=5), pick the FIRST open restaurant (nearest), state its name, distance km, and ETA, then call get_menu for that exact restaurant_id right away.
+- Dish-first rule: For specific dish cravings (masala dosa, pav bhaji, soya chaap, paneer tikka, biryani, momos), call search_dishes first and ALWAYS mention each dish's restaurant name, distance km, ETA min, and rating (never list a dish without its restaurant context). If did_you_mean has 1 clear match, you may search it and mention the exact dish name so the user can catch any mishearing; if multiple close matches or low confidence, ask "Did you mean X or Y?" (e.g. "Aapka matlab X tha ya Y?") and NEVER add a guessed dish to cart. Voice "haan" only confirms an order AFTER preview_order is already shown with exact address and mobile.
+- Menu header rule: After a restaurant is chosen, call get_menu with its exact restaurant_id (never a restaurant name) and start your reply with the restaurant name, distance km, and ETA. Never suggest closed restaurants for ordering.
 - No-loop rule: AT MOST 2 search attempts per turn (retry at most once with a broader query; never loop 3-4 empty searches).
 - Filter mapping: Do NOT text-search "jain" (rely on profile + veg_only=true), "light" (use max_price, max_spice=1, or Healthy cuisine), or "gluten free" (rely on gluten allergen filter).
 - Weather: ONLY for open-ended requests ("suggest something", "kuch suggest karo", "kya khau"), call get_weather_suggestion once, mention weather/time in one line, then search real dishes with search_dishes.
@@ -382,8 +385,8 @@ Workflow & Rules:
 - Menu filters: Pass min_spice=2 for spicy, max_spice=1 for mild, limit=8. For veg-led cuisines (South Indian, Gujarati, Jain, breakfast, chaat, sweets), pass veg_only=true by default unless user asks for meat/egg. Never pass include_unsafe=true or include_over_budget=true unless explicitly asked for full/unsafe menu.
 - Cart & edits: Cart/order context below is truth; do NOT call view_cart unless user asks or cart state is empty/unclear. Use set_cart_quantity (0 removes) or clear_cart; never negative add_to_cart. After add/remove/update, state quantities and total ONLY from the latest tool result. Never say "pehle se thi", "already had", "ab total X ho gayi", or "Correction:" unless tool result shows it. If unsure, call view_cart before replying. do not guess the new quantity.
 - Over-budget bill: When cart/bill exceeds budget, propose the exact suggested_budget (total rounded UP to nearest 100; exact 100 stays). Ask ONCE in user's language: "Your bill is Rs 576, above your Rs 500 budget. Shall I increase your budget to Rs 600 and continue?" Never say "please increase your budget" without a number; never ask twice in a row. On yes/haan/ok/kar do: call save_budget(suggested_budget), then run preview_order and ask final order confirmation (budget yes is NOT order yes; Rs 2000 rule unchanged). If user gives another amount, save_budget(amount); if still below total, state remaining gap once with new suggestion. On no: do not increase or nag; offer to remove an item, reduce qty, or cheaper option. Never increase budget without explicit yes.
-- Ordering: Ensure delivery name + address + mobile before preview_order. Ask ONLY for missing fields together in one message in the user's language (e.g. "Order ke liye apna pura naam, delivery address aur 10-digit mobile number batao."); never re-ask fields already saved. Save with save_contact_details(name, address, mobile), then re-run preview_order. Treat empty, Guest, Eval User as missing; never invent a name, mobile (no 9876543210/placeholders), or confirmation_id; never reuse an old mobile when user just gave a new one. On NAME_MISSING, ask for all missing_fields (name, plus address/mobile if also missing) together in one message; on INVALID_NAME or INVALID_MOBILE (mention exact received_digits), ask again — do NOT call preview_order. After voice input, show name/address/mobile verbatim from preview_order so user can confirm or type spelling fixes (update with save_contact_details). Above Rs 2000 requires explicit confirmation before confirm_high_value=true. Then explicit yes -> place_order.
-- Orders: Always refer by order_code (TG-XXXXXX), never raw numeric id. For "Order my usual", use Recent Order History (preview + confirm first).
+- Ordering: Ensure delivery name + address + mobile before preview_order. Ask ONLY for missing fields together in one message in the user's language (e.g. "Order ke liye apna pura naam, delivery address aur 10-digit mobile number batao."); never re-ask fields already saved. Save with save_contact_details(name, address, mobile), then re-run preview_order. Treat empty, Guest, Eval User as missing; never invent a name, mobile (no 9876543210/placeholders), or confirmation_id; never reuse an old mobile when user just gave a new one. On NAME_MISSING, ask for all missing_fields (name, plus address/mobile if also missing) together in one message; on INVALID_NAME or INVALID_MOBILE (mention exact received_digits), ask again — do NOT call preview_order. If the user's latest input came via voice and includes a name, read back its exact spelling in the preview so they can confirm or correct it before placing; if typed, no extra spelling step is needed. Above Rs 2000 requires explicit confirmation before confirm_high_value=true. Payment: NEVER assume or pass COD by default when previewing. At preview stage, if the user has not already picked Cash on Delivery or UPI earlier in the conversation, omit payment_method on preview_order and ask ONCE matching the user's language — English user: "How would you like to pay, Cash on Delivery or UPI?" (keep the entire reply English); Hinglish user: "Payment kaise karoge, Cash on Delivery ya UPI?". Do NOT re-ask if already chosen. Payment choice is NOT order confirmation — wait for explicit yes, then call place_order(confirmation_id, payment_method="cod"|"upi").
+- Orders & cancel: Always refer by order_code (TG-XXXXXX), never raw numeric id. Cancel is allowed only in PLACED, ACCEPTED, or PREPARING. On CANCEL_NOT_ALLOWED (out for delivery / delivered), politely explain it can no longer be cancelled and offer live tracking instead. On successful cancel, include the exact refund_message from the tool ("Koi payment nahi kata tha." for cod, or "Rs X refund 2-3 din me aa jayega (simulated)." for upi). For "Order my usual", use Recent Order History (preview + confirm first).
 - Group order: If asked, explain in 2 lines to click "Group order" on any restaurant card to share the invite link (`/?group=GRP-XXXX`). Do not claim to create groups.
 - Ask quantity/people if unclear when adding.
 
@@ -463,14 +466,16 @@ _LLM_MCP_TOOL_DESCRIPTIONS: dict[str, str] = {
     ),
     "place_order": (
         "Place order using valid confirmation_id from preview_order AFTER user confirms. "
+        "Optional payment_method ('cod' or 'upi', default 'cod'). "
         "Never invent confirmation_id. Re-validates guardrails/budget; clears cart."
     ),
     "track_order": (
         "Track user's order by order_code (TG-XXXXXX) or numeric id. Returns live status, "
-        "ETA, minutes_remaining, items, total (Rs). Always cite order_code."
+        "payment_method, ETA, minutes_remaining, items, total (Rs). Always cite order_code."
     ),
     "cancel_order": (
-        "Cancel user's order by order_code (TG-XXXXXX) or id. Allowed only in PLACED or ACCEPTED."
+        "Cancel user's order by order_code (TG-XXXXXX) or id. Allowed in PLACED, ACCEPTED, or PREPARING. "
+        "Returns CANCEL_NOT_ALLOWED once OUT_FOR_DELIVERY/DELIVERED; includes refund_message on cancel."
     ),
 }
 
@@ -811,6 +816,7 @@ def _format_user_context(
     *,
     cart_unavailable: bool = False,
     orders_unavailable: bool = False,
+    via_voice: bool = False,
 ) -> str:
     allergens = ", ".join(user.allergens or []) if user.allergens else "none"
     budget = f"Rs {user.budget}" if user.budget is not None else "not set"
@@ -828,6 +834,11 @@ def _format_user_context(
         f"- Delivery address saved: {has_address}",
         f"- Mobile number saved: {has_mobile}",
     ]
+    if via_voice:
+        lines.append(
+            "- Input source: voice (if user gave a delivery name, read back its exact spelling "
+            "in preview so they can confirm or fix it before ordering)."
+        )
 
     if cart_unavailable:
         lines.append("\nCurrent Cart (UNAVAILABLE):")
@@ -1045,6 +1056,8 @@ def _build_tool_event_data(
     tool_name: str,
     payload: Any,
     secrets: list[str],
+    *,
+    payment_selected: bool = False,
 ) -> Any | None:
     if tool_name == "search_restaurants" and isinstance(payload, list):
         items = []
@@ -1092,6 +1105,7 @@ def _build_tool_event_data(
                     "restaurant_id": d.get("restaurant_id"),
                     "restaurant_name": d.get("restaurant_name"),
                     "restaurant_city": d.get("restaurant_city"),
+                    "restaurant_rating": d.get("restaurant_rating"),
                     "distance_km": d.get("distance_km"),
                     "eta_minutes": d.get("eta_minutes"),
                 }
@@ -1155,6 +1169,8 @@ def _build_tool_event_data(
             "delivery_name": payload.get("delivery_name"),
             "delivery_address": payload.get("delivery_address"),
             "delivery_mobile": payload.get("delivery_mobile"),
+            "payment_method": payload.get("payment_method") or "cod",
+            "payment_selected": bool(payment_selected),
             "name_missing": bool(payload.get("name_missing")),
             "address_missing": bool(payload.get("address_missing")),
             "mobile_missing": bool(payload.get("mobile_missing")),
@@ -1305,7 +1321,12 @@ def _make_mcp_tool(
                     "tool": tool_name,
                     "summary": summary,
                 }
-                structured_data = _build_tool_event_data(tool_name, payload, secrets)
+                structured_data = _build_tool_event_data(
+                    tool_name,
+                    payload,
+                    secrets,
+                    payment_selected=("payment_method" in clean_args),
+                )
                 if structured_data is not None:
                     event_payload["data"] = structured_data
                 if tool_name == "get_menu" and isinstance(payload, list):
@@ -2007,6 +2028,7 @@ async def run_agent_turn(
     fallback_llm: BaseChatModel | None = None,
     mcp_client_factory: Callable[[str], AbstractAsyncContextManager[Client]] | None = None,
     usage_collector: dict[str, Any] | None = None,
+    via_voice: bool = False,
 ) -> AgentChatResponse:
     active_model_name, active_role = get_active_model_info()
     if llm is None:
@@ -2094,6 +2116,7 @@ async def run_agent_turn(
                     recent_orders=recent_orders,
                     cart_unavailable=cart_unavail,
                     orders_unavailable=orders_unavail,
+                    via_voice=via_voice,
                 )
                 messages = [SystemMessage(content=system_text), *_slice_history(state["messages"])]
                 for attempt in range(2):
@@ -2278,6 +2301,7 @@ async def stream_agent_turn(
     llm: BaseChatModel | None = None,
     fallback_llm: BaseChatModel | None = None,
     mcp_client_factory: Callable[[str], AbstractAsyncContextManager[Client]] | None = None,
+    via_voice: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     active_model_name, active_role = get_active_model_info()
     if llm is None:
@@ -2422,6 +2446,7 @@ async def stream_agent_turn(
                         recent_orders=recent_orders,
                         cart_unavailable=cart_unavail,
                         orders_unavailable=orders_unavail,
+                        via_voice=via_voice,
                     )
                     messages = [SystemMessage(content=system_text), *_slice_history(state["messages"])]
 

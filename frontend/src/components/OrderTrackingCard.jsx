@@ -42,7 +42,19 @@ export default function OrderTrackingCard({ order, orderCount, onCancelOrder }) 
 
   const isCancelled = order.status === "CANCELLED";
   const isDelivered = order.status === "DELIVERED";
-  const canCancel = order.status === "PLACED" || order.status === "ACCEPTED";
+  const isOutForDelivery = order.status === "OUT_FOR_DELIVERY";
+  const canCancel =
+    order.status === "PLACED" ||
+    order.status === "ACCEPTED" ||
+    order.status === "PREPARING";
+  const paymentMethod = String(order.payment_method || "cod").toLowerCase();
+  const paymentLabel =
+    paymentMethod === "upi" ? "📱 UPI (simulated)" : "💵 Cash on Delivery";
+  const refundText =
+    order.refund_message ||
+    (paymentMethod === "upi"
+      ? `Rs ${order.total} refund 2-3 din me aa jayega (simulated).`
+      : "Koi payment nahi kata tha.");
   const activeIdx = STAGE_INDEX[order.status] ?? 0;
   const code = order.order_code || `#${order.id}`;
   const items = order.items || [];
@@ -98,6 +110,7 @@ export default function OrderTrackingCard({ order, orderCount, onCancelOrder }) 
         <span className={`order-status-badge ${isCancelled ? "cancelled" : ""}`}>
           {order.status}
         </span>
+        <span className="tracking-payment-badge">{paymentLabel}</span>
         {orderCount > 0 && (
           <span className="order-nth-tag">
             Your {formatOrdinal(orderCount)} order
@@ -146,6 +159,10 @@ export default function OrderTrackingCard({ order, orderCount, onCancelOrder }) 
         <strong>₹{order.total}</strong>
       </div>
 
+      {isCancelled && (
+        <div className="refund-note">💸 {refundText}</div>
+      )}
+
       {!isCancelled && !isDelivered && order.eta_minutes > 0 && (
         <div className="tracking-eta-note">
           Estimated delivery: ~{order.eta_minutes} min (live demo simulation)
@@ -167,7 +184,7 @@ export default function OrderTrackingCard({ order, orderCount, onCancelOrder }) 
 
       {canCancel && confirming && (
         <div className="cancel-confirm-box">
-          <span>Are you sure you want to cancel?</span>
+          <span>Pakka cancel karu?</span>
           <div className="cancel-confirm-actions">
             <button
               type="button"
@@ -186,6 +203,21 @@ export default function OrderTrackingCard({ order, orderCount, onCancelOrder }) 
               Keep order
             </button>
           </div>
+        </div>
+      )}
+
+      {!canCancel && !isCancelled && (
+        <div
+          className="cancel-disabled-note"
+          title={
+            isOutForDelivery
+              ? "Order is out for delivery and cannot be cancelled."
+              : "Order has already been delivered and cannot be cancelled."
+          }
+        >
+          {isOutForDelivery
+            ? "Cannot cancel — order is out for delivery."
+            : "Cannot cancel — order has been delivered."}
         </div>
       )}
 

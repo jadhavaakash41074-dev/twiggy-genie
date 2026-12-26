@@ -108,11 +108,28 @@ function buildWhyTags(dish, user) {
 }
 
 function RestaurantCard({ rest, disabled, onOpenMenu, onStartGroup }) {
-  const locLine = formatLocationLine(rest.city, rest.distance_km, rest.eta_minutes);
   const visual = getCuisineVisual(rest.cuisine);
+  const tappable = !disabled && Boolean(rest.is_open);
+  const hasDist = typeof rest.distance_km === "number";
+  const hasEta = typeof rest.eta_minutes === "number";
 
   return (
-    <article className="food-card restaurant-card">
+    <article
+      className={`food-card restaurant-card ${tappable ? "tappable-card" : ""}`}
+      role={tappable ? "button" : undefined}
+      tabIndex={tappable ? 0 : undefined}
+      onClick={tappable ? () => onOpenMenu(rest) : undefined}
+      onKeyDown={
+        tappable
+          ? (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onOpenMenu(rest);
+              }
+            }
+          : undefined
+      }
+    >
       <div className={`card-visual-band ${visual.cls}`} aria-hidden="true">
         <span className="card-visual-emoji">{visual.emoji}</span>
         <span className="card-visual-rating">⭐ {Number(rest.rating || 0).toFixed(1)}</span>
@@ -135,25 +152,48 @@ function RestaurantCard({ rest, disabled, onOpenMenu, onStartGroup }) {
             <span>{"₹".repeat(Math.max(1, Math.min(4, rest.price_band)))}</span>
           </>
         ) : null}
+        {rest.city ? (
+          <>
+            <span>•</span>
+            <span>{rest.city}</span>
+          </>
+        ) : null}
       </div>
 
-      {locLine && <div className="food-card-location">{locLine}</div>}
+      {(hasDist || hasEta) && (
+        <div className="distance-eta-chips">
+          {hasDist && (
+            <span className="metric-chip distance">
+              📍 {rest.distance_km.toFixed(1)} km
+            </span>
+          )}
+          {hasEta && (
+            <span className="metric-chip eta">⏱ {rest.eta_minutes} min</span>
+          )}
+        </div>
+      )}
 
       <div className="card-btn-row">
         <button
           type="button"
           className="card-action-btn secondary"
-          disabled={disabled}
-          onClick={() => onOpenMenu(rest)}
+          disabled={disabled || !rest.is_open}
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenMenu(rest);
+          }}
         >
-          View menu
+          {rest.is_open ? "View menu" : "Closed"}
         </button>
         {onStartGroup && rest.is_open && (
           <button
             type="button"
             className="card-action-btn group-btn"
             disabled={disabled}
-            onClick={() => onStartGroup(rest.id)}
+            onClick={(e) => {
+              e.stopPropagation();
+              onStartGroup(rest.id);
+            }}
           >
             Group order
           </button>
@@ -203,8 +243,29 @@ function DishCard({ dish, user, onAddDish, showRestaurant = false }) {
       </div>
       {showRestaurant && dish.restaurant_name && (
         <div className="dish-rest-badge">
-          <span className="dish-rest-name">🍽️ {dish.restaurant_name}</span>
-          {dishLoc && <span className="dish-rest-loc">{dishLoc}</span>}
+          <span className="dish-rest-name">
+            🍽️ {dish.restaurant_name}
+            {typeof dish.restaurant_rating === "number"
+              ? ` • ⭐ ${dish.restaurant_rating.toFixed(1)}`
+              : ""}
+          </span>
+          {(typeof dish.distance_km === "number" ||
+            typeof dish.eta_minutes === "number" ||
+            dishLoc) && (
+            <div className="distance-eta-chips compact">
+              {typeof dish.distance_km === "number" && (
+                <span className="metric-chip distance">
+                  📍 {dish.distance_km.toFixed(1)} km
+                </span>
+              )}
+              {typeof dish.eta_minutes === "number" && (
+                <span className="metric-chip eta">⏱ {dish.eta_minutes} min</span>
+              )}
+              {typeof dish.distance_km !== "number" &&
+                typeof dish.eta_minutes !== "number" &&
+                dishLoc && <span className="dish-rest-loc">{dishLoc}</span>}
+            </div>
+          )}
         </div>
       )}
       <div className="food-card-top">
@@ -265,11 +326,18 @@ function DishCard({ dish, user, onAddDish, showRestaurant = false }) {
 }
 
 function BillConfirmCard({ data, decision, streaming, onConfirm, onCancel }) {
+  const [paymentMethod, setPaymentMethod] = useState(() => {
+    if (data?.payment_selected && ["cod", "upi"].includes(String(data?.payment_method || "").toLowerCase())) {
+      return String(data.payment_method).toLowerCase();
+    }
+    return "";
+  });
   const nameMissing =
     Boolean(data.name_missing) ||
     !data.delivery_name ||
     !String(data.delivery_name).trim();
-  const locked = Boolean(decision) || streaming || nameMissing;
+  const paymentMissing = !paymentMethod;
+  const locked = Boolean(decision) || streaming || nameMissing || paymentMissing;
   const items = data?.items || [];
   const billLoc = formatLocationLine(
     data.restaurant_city,
@@ -339,6 +407,40 @@ function BillConfirmCard({ data, decision, streaming, onConfirm, onCancel }) {
         )}
       </div>
 
+      <div className="payment-selector" role="radiogroup" aria-label="Payment method">
+        <div className="payment-selector-title">Payment method</div>
+        <div className="payment-selector-row">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={paymentMethod === "cod"}
+            className={`payment-btn ${paymentMethod === "cod" ? "selected" : ""}`}
+            disabled={Boolean(decision) || streaming}
+            onClick={() => setPaymentMethod("cod")}
+          >
+            💵 Cash on Delivery
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={paymentMethod === "upi"}
+            className={`payment-btn ${paymentMethod === "upi" ? "selected" : ""}`}
+            disabled={Boolean(decision) || streaming}
+            onClick={() => setPaymentMethod("upi")}
+          >
+            📱 UPI
+          </button>
+        </div>
+        {paymentMethod === "upi" && (
+          <div className="payment-note">
+            Simulated demo payment — no real money will be charged.
+          </div>
+        )}
+        {!paymentMethod && !decision && (
+          <div className="payment-hint">Choose payment to continue</div>
+        )}
+      </div>
+
       {nameMissing && (
         <div className="bill-address">
           <span className="bill-warn">
@@ -352,7 +454,7 @@ function BillConfirmCard({ data, decision, streaming, onConfirm, onCancel }) {
           type="button"
           className="bill-btn confirm"
           disabled={locked}
-          onClick={onConfirm}
+          onClick={() => onConfirm(paymentMethod)}
         >
           ✅ Yes, place order
         </button>
@@ -445,7 +547,24 @@ export default function ResultCards({
               {(restInfo || restId) && (
                 <div className="menu-section-header">
                   <strong>🍽️ {restLabel}</strong>
-                  {menuLoc && <span className="food-card-location">{menuLoc}</span>}
+                  {restInfo &&
+                  (typeof restInfo.distance_km === "number" ||
+                    typeof restInfo.eta_minutes === "number") ? (
+                    <div className="distance-eta-chips compact">
+                      {typeof restInfo.distance_km === "number" && (
+                        <span className="metric-chip distance">
+                          📍 {restInfo.distance_km.toFixed(1)} km
+                        </span>
+                      )}
+                      {typeof restInfo.eta_minutes === "number" && (
+                        <span className="metric-chip eta">
+                          ⏱ {restInfo.eta_minutes} min
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    menuLoc && <span className="food-card-location">{menuLoc}</span>
+                  )}
                 </div>
               )}
               <div className="cards-grid">
@@ -492,9 +611,11 @@ export default function ResultCards({
               data={step.data}
               decision={step.decision}
               streaming={streaming}
-              onConfirm={() => {
+              onConfirm={(chosenPayment) => {
+                const pm = chosenPayment === "upi" ? "upi" : "cod";
+                const label = pm === "upi" ? "UPI (payment_method=upi)" : "Cash on Delivery (payment_method=cod)";
                 onPreviewDecision(msgId, idx, "confirm");
-                onSendMessage("Yes, confirmed. Please place the order.");
+                onSendMessage(`Yes, confirmed. Please place the order using ${label}.`);
               }}
               onCancel={() => {
                 onPreviewDecision(msgId, idx, "cancel");

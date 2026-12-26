@@ -2079,9 +2079,32 @@ async def test_cancel_allowed_in_placed_blocked_after_preparing():
             user_id=user.id,
             restaurant_id="R010",
             status="PLACED",
+            payment_method="upi",
             total=320,
             eta_minutes=20,
             placed_at=base - timedelta(seconds=90),  # 30% of 300s -> PREPARING
+        ),
+        "TG-CAN003": Order(
+            id=13,
+            order_code="TG-CAN003",
+            user_id=user.id,
+            restaurant_id="R010",
+            status="PLACED",
+            payment_method="upi",
+            total=400,
+            eta_minutes=20,
+            placed_at=base - timedelta(seconds=210),  # 70% of 300s -> OUT_FOR_DELIVERY
+        ),
+        "TG-CAN004": Order(
+            id=14,
+            order_code="TG-CAN004",
+            user_id=user.id,
+            restaurant_id="R010",
+            status="PLACED",
+            payment_method="cod",
+            total=280,
+            eta_minutes=20,
+            placed_at=base - timedelta(seconds=360),  # 120% of 300s -> DELIVERED
         ),
     }
 
@@ -2107,15 +2130,43 @@ async def test_cancel_allowed_in_placed_blocked_after_preparing():
 
     db = _FakeCancelDB()
 
+    # Cancel in PLACED (default cod) succeeds with COD refund line
     cancelled = await order_service.cancel_order(db, user, "TG-CAN001", now=base)
     assert cancelled.status == "CANCELLED"
     assert cancelled.status_label == "Cancelled"
+    assert cancelled.payment_method == "cod"
+    assert cancelled.refund_message == "Koi payment nahi kata tha."
 
-    with pytest.raises(HTTPException) as exc_info:
-        await order_service.cancel_order(db, user, "TG-CAN002", now=base)
-    assert exc_info.value.status_code == 400
-    assert "being prepared" in str(exc_info.value.detail).lower()
-    assert orders_map["TG-CAN002"].status == "PREPARING"
+    # Double cancel returns clear ALREADY_CANCELLED without crashing
+    with pytest.raises(HTTPException) as exc_dup:
+        await order_service.cancel_order(db, user, "TG-CAN001", now=base)
+    assert exc_dup.value.status_code == 400
+    assert exc_dup.value.detail["error"] == "ALREADY_CANCELLED"
+
+    # Cancel in PREPARING (upi) succeeds with simulated UPI refund line
+    cancelled_prep = await order_service.cancel_order(db, user, "TG-CAN002", now=base)
+    assert cancelled_prep.status == "CANCELLED"
+    assert cancelled_prep.payment_method == "upi"
+    assert cancelled_prep.refund_message == "Rs 320 refund 2-3 din me aa jayega (simulated)."
+
+    # Cancel in OUT_FOR_DELIVERY blocked with CANCEL_NOT_ALLOWED, order unchanged
+    with pytest.raises(HTTPException) as exc_ofd:
+        await order_service.cancel_order(db, user, "TG-CAN003", now=base)
+    assert exc_ofd.value.status_code == 400
+    assert exc_ofd.value.detail == {
+        "error": "CANCEL_NOT_ALLOWED",
+        "stage": "out_for_delivery",
+        "message": "Order is out for delivery and cannot be cancelled.",
+    }
+    assert orders_map["TG-CAN003"].status == "OUT_FOR_DELIVERY"
+
+    # Cancel in DELIVERED blocked with CANCEL_NOT_ALLOWED, order unchanged
+    with pytest.raises(HTTPException) as exc_del:
+        await order_service.cancel_order(db, user, "TG-CAN004", now=base)
+    assert exc_del.value.status_code == 400
+    assert exc_del.value.detail["error"] == "CANCEL_NOT_ALLOWED"
+    assert exc_del.value.detail["stage"] == "delivered"
+    assert orders_map["TG-CAN004"].status == "DELIVERED"
 
 
 @pytest.mark.asyncio
@@ -4726,6 +4777,413 @@ async def test_mcp_authenticate_rejects_missing_and_invalid_token():
     with patch.object(mcp_srv, "get_http_headers", return_value={"authorization": "Bearer not-a-real-jwt"}):
         with pytest.raises(ToolError, match="Authentication failed"):
             await mcp_srv._authenticate(fake_session)
+
+
+@pytest.mark.asyncio
+async def test_payment_method_default_cod_upi_and_invalid_rejected():
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi import HTTPException
+    from pydantic import ValidationError
+
+    from app.models.cart import CartItem
+    from app.models.order import Order, OrderConfirmation
+    from app.models.restaurant import Dish, Restaurant
+    from app.schemas.order import PlaceOrderRequest, PreviewRequest
+    from app.services import agent_service as ag
+    from app.services import order_service
+
+    # Schema defaults & validation
+    assert PreviewRequest().payment_method == "cod"
+    assert PlaceOrderRequest(confirmation_id="c1").payment_method == "cod"
+    assert PlaceOrderRequest(confirmation_id="c1", payment_method="UPI").payment_method == "upi"
+    with pytest.raises(ValidationError):
+        PlaceOrderRequest(confirmation_id="c1", payment_method="crypto")
+
+    user = _make_user(985)
+    user.name = "Aarav Sharma"
+    user.address = "12 MG Road"
+    user.mobile = "9876543210"
+    rest = Restaurant(
+        id="R010",
+        name="Test Kitchen",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.97,
+        lng=77.59,
+        rating=4.5,
+        open_hours="09:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    dish = Dish(
+        id="D010",
+        restaurant_id="R010",
+        name="Dosa",
+        veg_type="veg",
+        jain_friendly=False,
+        spice_level=1,
+        allergens=[],
+        price=150,
+        prep_minutes=10,
+        rating=4.5,
+    )
+    ci = CartItem(id=1, user_id=user.id, restaurant_id="R010", dish_id="D010", quantity=2)
+    confs: dict[str, OrderConfirmation] = {}
+    placed_orders: list[Order] = []
+
+    class _PayDB:
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "FROM order_confirmations" in sql:
+                return SimpleNamespace(scalar_one_or_none=lambda: confs.get("cid-pay"))
+            if "FROM cart_items" in sql:
+                return SimpleNamespace(all=lambda: [(ci, dish, rest)])
+            return SimpleNamespace(all=lambda: [], scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        async def scalar(self, stmt):
+            return None
+
+        def add(self, obj):
+            if isinstance(obj, OrderConfirmation):
+                obj.id = "cid-pay"
+                confs[obj.id] = obj
+            elif isinstance(obj, Order):
+                obj.id = len(placed_orders) + 1
+                placed_orders.append(obj)
+
+        async def flush(self):
+            pass
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    db = _PayDB()
+
+    # Invalid payment method rejected in service (for MCP / direct callers)
+    with pytest.raises(HTTPException) as exc_bad:
+        await order_service.preview_order(db, user, payment_method="card")
+    assert exc_bad.value.status_code == 400
+    assert exc_bad.value.detail["error"] == "INVALID_PAYMENT_METHOD"
+
+    # Default cod works without specifying payment_method
+    prev_cod = await order_service.preview_order(db, user)
+    assert prev_cod.payment_method == "cod"
+    placed_cod = await order_service.place_order(db, user, prev_cod.confirmation_id)
+    assert placed_cod.payment_method == "cod"
+
+    # UPI preview + place saved and shown in OrderOut and SSE preview event
+    prev_upi = await order_service.preview_order(db, user, payment_method="upi")
+    assert prev_upi.payment_method == "upi"
+    ev_data = ag._build_tool_event_data("preview_order", prev_upi.model_dump(), [])
+    assert ev_data["payment_method"] == "upi"
+
+    confs["cid-pay"].used_at = None
+    confs["cid-pay"].expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    placed_upi = await order_service.place_order(
+        db,
+        user,
+        prev_upi.confirmation_id,
+        payment_method="upi",
+    )
+    assert placed_upi.payment_method == "upi"
+
+    # Refund line matches payment method
+    assert order_service.build_refund_message("cod", 300) == "Koi payment nahi kata tha."
+    assert order_service.build_refund_message("upi", 300) == "Rs 300 refund 2-3 din me aa jayega (simulated)."
+
+    # Invalid payment method rejected in place_order too
+    with pytest.raises(HTTPException) as exc_bad_place:
+        await order_service.place_order(db, user, "cid-pay", payment_method="bitcoin")
+    assert exc_bad_place.value.detail["error"] == "INVALID_PAYMENT_METHOD"
+
+
+@pytest.mark.asyncio
+async def test_voice_transcribe_auth_size_and_roman_output(monkeypatch):
+    from app.config import settings
+    from app.services import voice_service
+    from app.services.rate_limit import voice_transcribe_user_limiter
+
+    voice_transcribe_user_limiter.clear()
+    transport = httpx.ASGITransport(app=app)
+
+    async def _noop_db():
+        yield AsyncMock()
+
+    app.dependency_overrides[get_db] = _noop_db
+    try:
+        # 1. Unauthenticated request rejected
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            r_unauth = await client.post(
+                "/api/voice/transcribe",
+                files={"audio": ("clip.webm", b"abc", "audio/webm")},
+            )
+            assert r_unauth.status_code == 401
+    finally:
+        app.dependency_overrides.clear()
+
+    user = _make_user(990)
+
+    async def _override_user():
+        return user
+
+    app.dependency_overrides[get_db] = _noop_db
+    app.dependency_overrides[get_current_user] = _override_user
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 2. Empty upload rejected
+            r_empty = await client.post(
+                "/api/voice/transcribe",
+                files={"audio": ("clip.webm", b"", "audio/webm")},
+            )
+            assert r_empty.status_code == 400
+
+            # 3. Oversized upload rejected
+            r_big = await client.post(
+                "/api/voice/transcribe",
+                files={"audio": ("clip.webm", b"x" * (voice_service.MAX_AUDIO_BYTES + 10), "audio/webm")},
+            )
+            assert r_big.status_code == 413
+
+            # 4. Duration > 15s rejected
+            r_dur = await client.post(
+                "/api/voice/transcribe",
+                files={"audio": ("clip.webm", b"abc123", "audio/webm")},
+                data={"duration_seconds": "18.0"},
+            )
+            assert r_dur.status_code == 400
+
+            # 5. Missing GROQ_API_KEY returns 503
+            monkeypatch.setattr(settings, "GROQ_API_KEY", None)
+            r_nokey = await client.post(
+                "/api/voice/transcribe",
+                files={"audio": ("clip.webm", b"abc123", "audio/webm")},
+            )
+            assert r_nokey.status_code == 503
+
+            # 6. Mocked Groq Whisper response transliterates Devanagari to Roman & returns {"text": ...} only
+            monkeypatch.setattr(settings, "GROQ_API_KEY", "test-groq-key-not-real")
+            captured_req: dict[str, Any] = {}
+
+            class _FakeResp:
+                status_code = 200
+
+                def json(self):
+                    return {"text": "पाव भाजी मुंबई 2 Suraj Kumar"}
+
+            class _FakeClient:
+                async def post(self, url, headers=None, data=None, files=None, timeout=None):
+                    captured_req["url"] = url
+                    captured_req["model"] = data.get("model")
+                    captured_req["language"] = data.get("language")
+                    captured_req["prompt"] = data.get("prompt")
+                    return _FakeResp()
+
+            roman = await voice_service.transcribe_audio_bytes(
+                b"abc123",
+                http_client=_FakeClient(),
+            )
+            assert roman == "pav bhaji Mumbai 2 Suraj Kumar"
+            assert captured_req["model"] == "whisper-large-v3-turbo"
+            assert captured_req["language"] == "hi"
+            assert "Pav Bhaji" in captured_req["prompt"]
+            assert "Bengaluru" in captured_req["prompt"]
+
+            with patch(
+                "app.routers.voice.transcribe_audio_bytes",
+                new=AsyncMock(return_value="Suraj Kumar"),
+            ):
+                r_ok = await client.post(
+                    "/api/voice/transcribe",
+                    files={"audio": ("clip.webm", b"abc123", "audio/webm")},
+                    data={"duration_seconds": "4.2"},
+                )
+                assert r_ok.status_code == 200
+                assert r_ok.json() == {"text": "Suraj Kumar"}
+
+            # 7. Groq timeout returns 504 so frontend falls back to Web Speech
+            class _TimeoutClient:
+                async def post(self, *args, **kwargs):
+                    raise httpx.ReadTimeout("timeout")
+
+            from fastapi import HTTPException
+
+            with pytest.raises(HTTPException) as exc_to:
+                await voice_service.transcribe_audio_bytes(
+                    b"abc123",
+                    http_client=_TimeoutClient(),
+                )
+            assert exc_to.value.status_code == 504
+    finally:
+        app.dependency_overrides.clear()
+        voice_transcribe_user_limiter.clear()
+
+
+def test_payment_selected_flag_and_voice_name_readback():
+    from app.services import agent_service as ag
+
+    payload = {
+        "restaurant_id": "R010",
+        "restaurant_name": "Test Kitchen",
+        "items": [],
+        "total": 200,
+        "eta_minutes": 20,
+        "delivery_name": "Suraj Kumar",
+        "delivery_address": "12 MG Road",
+        "delivery_mobile": "9876543210",
+        "payment_method": "cod",
+        "name_missing": False,
+        "address_missing": False,
+        "mobile_missing": False,
+        "requires_high_value_confirmation": False,
+    }
+    ev_unselected = ag._build_tool_event_data("preview_order", payload, [])
+    assert ev_unselected["payment_selected"] is False
+
+    ev_selected = ag._build_tool_event_data(
+        "preview_order",
+        {**payload, "payment_method": "upi"},
+        [],
+        payment_selected=True,
+    )
+    assert ev_selected["payment_selected"] is True
+    assert ev_selected["payment_method"] == "upi"
+
+    user = _make_user(991)
+    ctx_typed = ag._format_user_context(user, via_voice=False)
+    ctx_voice = ag._format_user_context(user, via_voice=True)
+    assert "Input source: voice" not in ctx_typed
+    assert "Input source: voice" in ctx_voice
+
+    assert "How would you like to pay, Cash on Delivery or UPI?" in ag.GENIE_SYSTEM_PROMPT
+    assert "Payment kaise karoge, Cash on Delivery ya UPI?" in ag.GENIE_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_search_restaurants_sorted_by_distance_ascending():
+    from app.models.restaurant import Restaurant
+    from app.services import restaurant_service
+
+    # Mumbai center is (19.0760, 72.8777)
+    r_far = Restaurant(
+        id="R001",
+        name="Far High Rated",
+        city="Mumbai",
+        cuisine="South Indian",
+        description="Far.",
+        lat=19.20,
+        lng=72.95,
+        rating=4.9,
+        open_hours="09:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    r_mid = Restaurant(
+        id="R002",
+        name="Mid Place",
+        city="Mumbai",
+        cuisine="South Indian",
+        description="Mid.",
+        lat=19.12,
+        lng=72.90,
+        rating=4.5,
+        open_hours="09:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    r_near = Restaurant(
+        id="R003",
+        name="Nearest Spot",
+        city="Mumbai",
+        cuisine="South Indian",
+        description="Near.",
+        lat=19.08,
+        lng=72.88,
+        rating=4.1,
+        open_hours="09:00-23:00",
+        is_open=True,
+        price_band=1,
+    )
+
+    class _DistDB:
+        async def execute(self, stmt):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [r_far, r_mid, r_near]))
+
+    ordered = await restaurant_service.search_restaurants(
+        _DistDB(),
+        city="Mumbai",
+        cuisine="South Indian",
+        limit=3,
+    )
+    assert [r.id for r in ordered] == ["R003", "R002", "R001"]
+    dists = [restaurant_service.compute_distance_km(r, "Mumbai") for r in ordered]
+    assert dists == sorted(dists)
+
+
+@pytest.mark.asyncio
+async def test_search_dishes_includes_restaurant_context_fields_and_prompt_rules():
+    from app.models.restaurant import Dish, Restaurant
+    from app.services import agent_service as ag
+    from app.services import restaurant_service
+
+    rest = Restaurant(
+        id="R050",
+        name="Udupi Palace",
+        city="Mumbai",
+        cuisine="South Indian",
+        description="Authentic.",
+        lat=19.09,
+        lng=72.88,
+        rating=4.6,
+        open_hours="08:00-22:00",
+        is_open=True,
+        price_band=2,
+    )
+    dish = Dish(
+        id="D0500",
+        restaurant_id="R050",
+        name="Masala Dosa",
+        veg_type="veg",
+        jain_friendly=True,
+        spice_level=1,
+        allergens=[],
+        price=140,
+        prep_minutes=12,
+        rating=4.7,
+    )
+
+    class _DishDB:
+        async def execute(self, stmt):
+            return SimpleNamespace(all=lambda: [(dish, rest)])
+
+    results = await restaurant_service.search_dishes(
+        _DishDB(),
+        city="Mumbai",
+        query="dosa",
+        limit=5,
+    )
+    assert len(results) == 1
+    row = results[0]
+    assert row["restaurant_name"] == "Udupi Palace"
+    assert row["restaurant_city"] == "Mumbai"
+    assert row["restaurant_rating"] == 4.6
+    assert isinstance(row["distance_km"], float)
+    assert isinstance(row["eta_minutes"], int)
+
+    ev_data = ag._build_tool_event_data("search_dishes", results, [])
+    assert ev_data[0]["restaurant_name"] == "Udupi Palace"
+    assert ev_data[0]["restaurant_rating"] == 4.6
+    assert ev_data[0]["distance_km"] == row["distance_km"]
+    assert ev_data[0]["eta_minutes"] == row["eta_minutes"]
+
+    assert "search_restaurants(cuisine=..., limit=5)" in ag.GENIE_SYSTEM_PROMPT
+    assert "Konsa restaurant chunein?" in ag.GENIE_SYSTEM_PROMPT
+    assert "sabse nazdeek" in ag.GENIE_SYSTEM_PROMPT
+    assert "restaurant name, distance km, ETA min, and rating" in ag.GENIE_SYSTEM_PROMPT
 
 
 

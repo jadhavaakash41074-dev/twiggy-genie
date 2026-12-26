@@ -90,7 +90,7 @@ export function useChat({ token, onTurnComplete, onCartUpdate, onAuthError }) {
   }, []);
 
   const sendMessage = useCallback(
-    async (text) => {
+    async (text, { viaVoice = false } = {}) => {
       if (!token || !text.trim() || streamingRef.current) return;
       const trimmed = text.trim();
       lastPromptRef.current = trimmed;
@@ -123,6 +123,7 @@ export function useChat({ token, onTurnComplete, onCartUpdate, onAuthError }) {
           token,
           message: trimmed,
           sessionId: sessionId || undefined,
+          viaVoice,
           signal: controller.signal,
           onEvent: (event) => {
             if (event.type === "tool_start") {

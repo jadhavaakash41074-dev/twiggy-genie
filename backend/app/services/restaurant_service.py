@@ -36,6 +36,21 @@ def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     return radius_km * c
 
 
+def sort_restaurants_by_distance(
+    restaurants: Sequence[Restaurant],
+    user_city: str | None,
+) -> list[Restaurant]:
+    """Sort restaurants nearest-first when user_city is known; tie-break by rating desc."""
+    return sorted(
+        restaurants,
+        key=lambda r: (
+            (d if (d := compute_distance_km(r, user_city)) is not None else float("inf")),
+            -float(r.rating),
+            r.id,
+        ),
+    )
+
+
 async def search_restaurants(
     session: AsyncSession,
     *,
@@ -89,13 +104,19 @@ async def search_restaurants(
             )
         )
 
-    stmt = (
-        stmt.order_by(Restaurant.rating.desc(), Restaurant.id.asc())
-        .offset(safe_offset)
-        .limit(safe_limit)
+    stmt = stmt.order_by(Restaurant.rating.desc(), Restaurant.id.asc())
+    # When user city is known, sort matching rows by distance ascending before slicing.
+    has_city_center = bool(
+        city and city.strip() and CITY_CENTERS.get(city.strip().lower()) is not None
     )
+    if not has_city_center:
+        stmt = stmt.offset(safe_offset).limit(safe_limit)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
     result = await session.execute(stmt)
-    return list(result.scalars().all())
+    ordered = sort_restaurants_by_distance(list(result.scalars().all()), city)
+    return ordered[safe_offset : safe_offset + safe_limit]
 
 
 def fuzzy_suggest(
@@ -389,6 +410,7 @@ async def search_dishes(
                 "restaurant_id": rest.id,
                 "restaurant_name": rest.name,
                 "restaurant_city": rest.city,
+                "restaurant_rating": rest.rating,
                 "distance_km": dist_km,
                 "eta_minutes": eta_min,
             }

@@ -45,6 +45,7 @@ export default function GroupPanel({
   const [allergenNotice, setAllergenNotice] = useState("");
   const [preview, setPreview] = useState(null);
   const [highValueChecked, setHighValueChecked] = useState(false);
+  const [paymentMethod, setPaymentMethod] = useState("cod");
   const [placing, setPlacing] = useState(false);
   const [showMenu, setShowMenu] = useState(true);
 
@@ -218,7 +219,7 @@ export default function GroupPanel({
     setHighValueChecked(false);
     setPlacing(true);
     try {
-      const res = await placeGroupOrderApi(token, code, {});
+      const res = await placeGroupOrderApi(token, code, { paymentMethod });
       setPreview(res);
     } catch (err) {
       setError(err.message || "Could not prepare group bill preview.");
@@ -237,6 +238,7 @@ export default function GroupPanel({
         confirmHighValue: preview.requires_high_value_confirmation
           ? highValueChecked
           : false,
+        paymentMethod,
       });
       setPreview(null);
       await loadGroup();
@@ -602,6 +604,37 @@ export default function GroupPanel({
                             💡 {preview.budget_warning}
                           </div>
                         )}
+
+                        <div className="payment-selector" role="radiogroup" aria-label="Payment method">
+                          <div className="payment-selector-title">Payment method (host pays)</div>
+                          <div className="payment-selector-row">
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={paymentMethod === "cod"}
+                              className={`payment-btn ${paymentMethod === "cod" ? "selected" : ""}`}
+                              disabled={placing}
+                              onClick={() => setPaymentMethod("cod")}
+                            >
+                              💵 Cash on Delivery
+                            </button>
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked={paymentMethod === "upi"}
+                              className={`payment-btn ${paymentMethod === "upi" ? "selected" : ""}`}
+                              disabled={placing}
+                              onClick={() => setPaymentMethod("upi")}
+                            >
+                              📱 UPI
+                            </button>
+                          </div>
+                          {paymentMethod === "upi" && (
+                            <div className="payment-note">
+                              Simulated demo payment — no real money will be charged.
+                            </div>
+                          )}
+                        </div>
 
                         {preview.requires_high_value_confirmation && (
                           <label className="group-hv-check">

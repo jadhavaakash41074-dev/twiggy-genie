@@ -6,8 +6,28 @@ from app.schemas.auth import normalize_delivery_name, normalize_indian_mobile
 from app.schemas.commerce import CartItemOut
 
 
+VALID_PAYMENT_METHODS = frozenset({"cod", "upi"})
+
+
+def normalize_payment_method(value: str | None) -> str:
+    if value is None:
+        return "cod"
+    cleaned = str(value).strip().lower()
+    if not cleaned:
+        return "cod"
+    if cleaned not in VALID_PAYMENT_METHODS:
+        raise ValueError("Invalid payment_method: must be 'cod' or 'upi'")
+    return cleaned
+
+
 class PreviewRequest(BaseModel):
     confirm_high_value: bool = False
+    payment_method: str | None = "cod"
+
+    @field_validator("payment_method")
+    @classmethod
+    def validate_payment_method(cls, value: str | None) -> str:
+        return normalize_payment_method(value)
 
 
 class PreviewResponse(BaseModel):
@@ -22,6 +42,7 @@ class PreviewResponse(BaseModel):
     delivery_name: str | None = None
     delivery_address: str | None = None
     delivery_mobile: str | None = None
+    payment_method: str = "cod"
     name_missing: bool = False
     address_missing: bool
     mobile_missing: bool
@@ -31,6 +52,12 @@ class PreviewResponse(BaseModel):
 
 class PlaceOrderRequest(BaseModel):
     confirmation_id: str
+    payment_method: str | None = "cod"
+
+    @field_validator("payment_method")
+    @classmethod
+    def validate_payment_method(cls, value: str | None) -> str:
+        return normalize_payment_method(value)
 
 
 class OrderItemOut(BaseModel):
@@ -51,6 +78,8 @@ class OrderOut(BaseModel):
     restaurant_city: str | None = None
     status: str
     status_label: str = ""
+    payment_method: str = "cod"
+    refund_message: str | None = None
     total: int
     eta_minutes: int
     minutes_remaining: int = 0

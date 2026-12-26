@@ -227,7 +227,7 @@ export async function deleteGroupItemApi(
 export async function placeGroupOrderApi(
   token,
   code,
-  { confirmationId = null, confirmHighValue = false } = {}
+  { confirmationId = null, confirmHighValue = false, paymentMethod = "cod" } = {}
 ) {
   const resp = await fetch(`/api/groups/${encodeURIComponent(code)}/place`, {
     method: "POST",
@@ -238,12 +238,41 @@ export async function placeGroupOrderApi(
     body: JSON.stringify({
       confirmation_id: confirmationId || undefined,
       confirm_high_value: confirmHighValue,
+      payment_method: paymentMethod || "cod",
     }),
   });
   return parseJsonOrError(resp);
 }
 
-export async function streamAgentChat({ token, message, sessionId, onEvent, signal }) {
+export async function transcribeVoiceApi(token, audioBlob, durationSeconds) {
+  const form = new FormData();
+  const ext = String(audioBlob?.type || "").includes("mp4")
+    ? "mp4"
+    : String(audioBlob?.type || "").includes("ogg")
+      ? "ogg"
+      : "webm";
+  form.append("audio", audioBlob, `voice.${ext}`);
+  if (typeof durationSeconds === "number" && Number.isFinite(durationSeconds)) {
+    form.append("duration_seconds", durationSeconds.toFixed(2));
+  }
+  const resp = await fetch("/api/voice/transcribe", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+    body: form,
+  });
+  return parseJsonOrError(resp);
+}
+
+export async function streamAgentChat({
+  token,
+  message,
+  sessionId,
+  viaVoice = false,
+  onEvent,
+  signal,
+}) {
   const resp = await fetch("/api/agent/chat/stream", {
     method: "POST",
     headers: {
@@ -253,6 +282,7 @@ export async function streamAgentChat({ token, message, sessionId, onEvent, sign
     body: JSON.stringify({
       message,
       session_id: sessionId || undefined,
+      via_voice: Boolean(viaVoice),
     }),
     signal,
   });

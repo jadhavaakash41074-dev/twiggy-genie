@@ -104,6 +104,13 @@ async def list_restaurants(
                 eta_minutes=eta,
             )
         )
+    results.sort(
+        key=lambda r: (
+            r.distance_km if r.distance_km is not None else float("inf"),
+            -float(r.rating),
+            r.id,
+        )
+    )
     return results
 
 

@@ -106,7 +106,7 @@ async def search_restaurants(
         for dish in dishes:
             dishes_by_rest[dish.restaurant_id].append(dish)
 
-        return [
+        out = [
             RestaurantOut(
                 id=r.id,
                 name=r.name,
@@ -128,6 +128,14 @@ async def search_restaurants(
             )
             for r in restaurants
         ]
+        out.sort(
+            key=lambda r: (
+                r.distance_km if r.distance_km is not None else float("inf"),
+                -float(r.rating),
+                r.id,
+            )
+        )
+        return out
 
 
 @mcp.tool(
@@ -248,8 +256,9 @@ async def view_cart() -> CartOut:
         "Preview the current cart as a pending order and issue a confirmation_id (valid for 5 minutes). "
         "Re-validates all diet, allergen, open-restaurant, city, and budget guardrails, and requires a real delivery name "
         "(returns NAME_MISSING if empty, Guest, or Eval User). "
+        "Optional payment_method ('cod' or 'upi', default 'cod'). "
         "Returns confirmation_id, items, total (integer rupees), eta_minutes (minutes), "
-        "delivery_name, delivery_address, delivery_mobile, name_missing, address_missing, mobile_missing, expires_at, and requires_high_value_confirmation. "
+        "delivery_name, delivery_address, delivery_mobile, payment_method, name_missing, address_missing, mobile_missing, expires_at, and requires_high_value_confirmation. "
         "IMPORTANT: Always show this preview to the user and wait for explicit 'yes' before calling place_order. "
         "If name_missing, address_missing, or mobile_missing is true, ask the user for those delivery details first. "
         "If the order total exceeds Rs 2000, this call fails unless confirm_high_value=true; "
@@ -257,7 +266,10 @@ async def view_cart() -> CartOut:
         "Does not clear the cart or place an order. Requires Authorization Bearer JWT."
     )
 )
-async def preview_order(confirm_high_value: bool = False) -> PreviewResponse:
+async def preview_order(
+    confirm_high_value: bool = False,
+    payment_method: str = "cod",
+) -> PreviewResponse:
     async with AsyncSessionLocal() as session:
         user = await _authenticate(session)
         try:
@@ -265,6 +277,7 @@ async def preview_order(confirm_high_value: bool = False) -> PreviewResponse:
                 session,
                 user,
                 confirm_high_value=confirm_high_value,
+                payment_method=payment_method,
             )
         except HTTPException as exc:
             detail = json.dumps(exc.detail) if isinstance(exc.detail, dict) else str(exc.detail)
@@ -274,6 +287,7 @@ async def preview_order(confirm_high_value: bool = False) -> PreviewResponse:
 @mcp.tool(
     description=(
         "Place an order using a valid, unexpired confirmation_id returned by preview_order. "
+        "Optional payment_method ('cod' or 'upi', default 'cod'; invalid values rejected). "
         "IMPORTANT: Only call this tool AFTER calling preview_order and receiving explicit confirmation from the user. "
         "Never invent or guess a confirmation_id. "
         "Backend rejects missing, invalid, expired, reused, or stale (cart-changed) confirmations, missing delivery name (NAME_MISSING), "
@@ -282,11 +296,19 @@ async def preview_order(confirm_high_value: bool = False) -> PreviewResponse:
         "Requires Authorization Bearer JWT."
     )
 )
-async def place_order(confirmation_id: str) -> OrderOut:
+async def place_order(
+    confirmation_id: str,
+    payment_method: str = "cod",
+) -> OrderOut:
     async with AsyncSessionLocal() as session:
         user = await _authenticate(session)
         try:
-            return await order_service.place_order(session, user, confirmation_id)
+            return await order_service.place_order(
+                session,
+                user,
+                confirmation_id,
+                payment_method=payment_method,
+            )
         except HTTPException as exc:
             detail = json.dumps(exc.detail) if isinstance(exc.detail, dict) else str(exc.detail)
             raise ToolError(detail) from None
@@ -296,7 +318,7 @@ async def place_order(confirmation_id: str) -> OrderOut:
     description=(
         "Track an order owned by the authenticated user by order_code (e.g. TG-ABC123) or numeric order_id. "
         "Updates and returns the live simulated status (PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED, or CANCELLED), "
-        "order_code, Hinglish status_label, eta_minutes (minutes), minutes_remaining, restaurant_name, restaurant_city, total (integer rupees), "
+        "order_code, status_label, payment_method, refund_message (when cancelled), eta_minutes (minutes), minutes_remaining, restaurant_name, restaurant_city, total (integer rupees), "
         "placed_at, delivery snapshot, and ordered items. "
         "Always refer to the order by order_code in replies. Requires Authorization Bearer JWT."
     )
@@ -307,14 +329,16 @@ async def track_order(order_id: int | str) -> OrderOut:
         try:
             return await order_service.get_order(session, user, order_id)
         except HTTPException as exc:
-            raise ToolError(str(exc.detail)) from None
+            detail = json.dumps(exc.detail) if isinstance(exc.detail, dict) else str(exc.detail)
+            raise ToolError(detail) from None
 
 
 @mcp.tool(
     description=(
         "Cancel an order owned by the authenticated user by order_code (e.g. TG-ABC123) or numeric order_id. "
-        "Allowed only when the current status is PLACED or ACCEPTED; fails with a clear error once PREPARING or later. "
-        "Returns the updated OrderOut with status CANCELLED and order_code. Requires Authorization Bearer JWT."
+        "Allowed only when the current status is PLACED, ACCEPTED, or PREPARING; returns CANCEL_NOT_ALLOWED once OUT_FOR_DELIVERY or DELIVERED, "
+        "and ALREADY_CANCELLED on double cancel. "
+        "Returns the updated OrderOut with status CANCELLED, payment_method, refund_message, and order_code. Requires Authorization Bearer JWT."
     )
 )
 async def cancel_order(order_id: int | str) -> OrderOut:
@@ -323,7 +347,8 @@ async def cancel_order(order_id: int | str) -> OrderOut:
         try:
             return await order_service.cancel_order(session, user, order_id)
         except HTTPException as exc:
-            raise ToolError(str(exc.detail)) from None
+            detail = json.dumps(exc.detail) if isinstance(exc.detail, dict) else str(exc.detail)
+            raise ToolError(detail) from None
 
 
 mcp_app = mcp.http_app(path="/mcp", transport="streamable-http")

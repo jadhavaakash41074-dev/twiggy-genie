@@ -96,6 +96,7 @@ async def agent_chat(
         message=payload.message,
         session_id=session_id,
         mcp_url=mcp_url,
+        via_voice=payload.via_voice,
     )
 
 
@@ -134,6 +135,7 @@ async def agent_chat_stream(
             session_id=session_id,
             mcp_url=mcp_url,
             llm=llm,
+            via_voice=payload.via_voice,
         ):
             yield f"data: {json.dumps(event)}\n\n"
 

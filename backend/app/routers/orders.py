@@ -27,7 +27,12 @@ async def preview_order_endpoint(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> PreviewResponse:
-    return await preview_order(db, current_user, payload.confirm_high_value)
+    return await preview_order(
+        db,
+        current_user,
+        payload.confirm_high_value,
+        payment_method=payload.payment_method or "cod",
+    )
 
 
 @router.post(
@@ -40,7 +45,12 @@ async def place_order_endpoint(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> OrderOut:
-    return await place_order(db, current_user, payload.confirmation_id)
+    return await place_order(
+        db,
+        current_user,
+        payload.confirmation_id,
+        payment_method=payload.payment_method or "cod",
+    )
 
 
 @router.get("/orders", response_model=list[OrderOut])

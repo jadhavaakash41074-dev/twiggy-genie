@@ -37,6 +37,32 @@ async def _ensure_order_code_column(conn: Any, dialect: str) -> None:
         )
 
 
+async def _ensure_payment_method_column(conn: Any, dialect: str) -> None:
+    if dialect == "postgresql":
+        await conn.execute(
+            text(
+                "ALTER TABLE orders ADD COLUMN IF NOT EXISTS "
+                "payment_method VARCHAR(16) NOT NULL DEFAULT 'cod'"
+            )
+        )
+        await conn.execute(
+            text("UPDATE orders SET payment_method = 'cod' WHERE payment_method IS NULL")
+        )
+    elif dialect == "sqlite":
+        cols = (await conn.execute(text("PRAGMA table_info(orders)"))).all()
+        col_names = {row[1] for row in cols}
+        if "payment_method" not in col_names:
+            await conn.execute(
+                text(
+                    "ALTER TABLE orders ADD COLUMN "
+                    "payment_method VARCHAR(16) NOT NULL DEFAULT 'cod'"
+                )
+            )
+        await conn.execute(
+            text("UPDATE orders SET payment_method = 'cod' WHERE payment_method IS NULL")
+        )
+
+
 async def _ensure_budget_nullable(conn: Any, dialect: str) -> bool:
     if dialect != "postgresql":
         return False
@@ -96,6 +122,7 @@ async def run_startup_migrations(target_engine: AsyncEngine) -> dict[str, Any]:
     async with target_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await _ensure_order_code_column(conn, dialect)
+        await _ensure_payment_method_column(conn, dialect)
         budget_updated = await _ensure_budget_nullable(conn, dialect)
 
     backfilled = await _backfill_order_codes(target_engine)

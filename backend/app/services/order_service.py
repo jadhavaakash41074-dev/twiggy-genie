@@ -16,7 +16,7 @@ from app.models.restaurant import Dish, Restaurant
 from app.models.user import User
 from app.schemas.auth import is_missing_delivery_name
 from app.schemas.commerce import CartItemOut
-from app.schemas.order import OrderItemOut, OrderOut, PreviewResponse
+from app.schemas.order import OrderItemOut, OrderOut, PreviewResponse, normalize_payment_method
 from app.services.guardrail_service import (
     check_allergens,
     check_budget,
@@ -47,6 +47,27 @@ ORDER_STATUS_LABELS = {
 }
 
 TERMINAL_ORDER_STATUSES = frozenset({"DELIVERED", "CANCELLED"})
+CANCELLABLE_ORDER_STATUSES = frozenset({"PLACED", "ACCEPTED", "PREPARING"})
+
+
+def _normalize_payment_or_400(payment_method: str | None) -> str:
+    try:
+        return normalize_payment_method(payment_method)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "INVALID_PAYMENT_METHOD",
+                "message": str(exc),
+            },
+        ) from None
+
+
+def build_refund_message(payment_method: str | None, total: int) -> str:
+    pm = (payment_method or "cod").strip().lower()
+    if pm == "upi":
+        return f"Rs {int(total)} refund 2-3 din me aa jayega (simulated)."
+    return "Koi payment nahi kata tha."
 
 
 def generate_order_code() -> str:
@@ -240,7 +261,9 @@ async def preview_order(
     session: AsyncSession,
     user: User,
     confirm_high_value: bool = False,
+    payment_method: str | None = "cod",
 ) -> PreviewResponse:
+    pm = _normalize_payment_or_400(payment_method)
     delivery_name = _require_delivery_name(user)
     rows = await _load_cart_bundle(session, user.id)
     if not rows:
@@ -283,6 +306,7 @@ async def preview_order(
         delivery_name=delivery_name,
         delivery_address=user.address,
         delivery_mobile=user.mobile,
+        payment_method=pm,
         name_missing=False,
         address_missing=not (user.address and user.address.strip()),
         mobile_missing=not (user.mobile and user.mobile.strip()),
@@ -295,7 +319,9 @@ async def place_order(
     session: AsyncSession,
     user: User,
     confirmation_id: str,
+    payment_method: str | None = "cod",
 ) -> OrderOut:
+    pm = _normalize_payment_or_400(payment_method)
     _require_delivery_name(user)
     conf_stmt = (
         select(OrderConfirmation)
@@ -367,6 +393,7 @@ async def place_order(
         user_id=user.id,
         restaurant_id=restaurant.id,
         status="PLACED",
+        payment_method=pm,
         total=total,
         eta_minutes=eta_minutes,
         delivery_address=user.address,
@@ -402,6 +429,7 @@ async def place_order(
         restaurant_city=restaurant.city,
         status=order.status,
         status_label=get_status_label(order.status),
+        payment_method=order.payment_method or "cod",
         total=order.total,
         eta_minutes=order.eta_minutes,
         minutes_remaining=compute_minutes_remaining(order, order.status, now),
@@ -435,6 +463,12 @@ async def _build_order_out(
         restaurant_city=restaurant_city,
         status=order.status,
         status_label=get_status_label(order.status),
+        payment_method=order.payment_method or "cod",
+        refund_message=(
+            build_refund_message(order.payment_method, order.total)
+            if order.status == "CANCELLED"
+            else None
+        ),
         total=order.total,
         eta_minutes=order.eta_minutes,
         minutes_remaining=compute_minutes_remaining(order, order.status, now),
@@ -534,6 +568,12 @@ async def list_orders(
             restaurant_city=rest_cities.get(o.restaurant_id),
             status=o.status,
             status_label=get_status_label(o.status),
+            payment_method=o.payment_method or "cod",
+            refund_message=(
+                build_refund_message(o.payment_method, o.total)
+                if o.status == "CANCELLED"
+                else None
+            ),
             total=o.total,
             eta_minutes=o.eta_minutes,
             minutes_remaining=compute_minutes_remaining(o, o.status, now),
@@ -571,22 +611,33 @@ async def cancel_order(
     if new_status != order.status:
         order.status = new_status
 
-    if order.status not in ("PLACED", "ACCEPTED"):
-        if new_status != old_status:
-            await session.commit()
-        if order.status == "PREPARING":
-            detail = "Your order is being prepared and can no longer be cancelled."
-        elif order.status == "OUT_FOR_DELIVERY":
-            detail = "Your order is already out for delivery and can no longer be cancelled."
-        elif order.status == "DELIVERED":
-            detail = "Your order has already been delivered and cannot be cancelled."
-        elif order.status == "CANCELLED":
-            detail = "Your order has already been cancelled."
-        else:
-            detail = f"Cannot cancel order in status '{order.status}'"
+    if order.status == "CANCELLED":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=detail,
+            detail={
+                "error": "ALREADY_CANCELLED",
+                "stage": "cancelled",
+                "message": "This order is already cancelled.",
+            },
+        )
+
+    if order.status not in CANCELLABLE_ORDER_STATUSES:
+        if new_status != old_status:
+            await session.commit()
+        stage_key = order.status.lower()
+        if order.status == "OUT_FOR_DELIVERY":
+            msg = "Order is out for delivery and cannot be cancelled."
+        elif order.status == "DELIVERED":
+            msg = "Order has already been delivered and cannot be cancelled."
+        else:
+            msg = f"Cannot cancel order in status '{order.status}'."
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "CANCEL_NOT_ALLOWED",
+                "stage": stage_key,
+                "message": msg,
+            },
         )
 
     order.status = "CANCELLED"
