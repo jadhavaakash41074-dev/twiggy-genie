@@ -12,12 +12,70 @@ const WEATHER_ICONS = {
   clear: "☀️",
 };
 
-const SUGGESTIONS = [
-  "Something spicy",
-  "South Indian",
-  "Biryani",
-  "Light meal",
+const CRAVING_CHIPS = [
+  { label: "🌶️ Spicy cravings", text: "Show me something spicy" },
+  { label: "🧀 Cheesy", text: "I am craving something cheesy" },
+  { label: "🥗 Light & healthy", text: "Light and healthy options" },
+  { label: "🍰 Sweet tooth", text: "Show me desserts and sweets" },
+  { label: "💰 Under Rs 300", text: "Budget meal under Rs 300" },
+  { label: "✨ Surprise me", text: "Surprise me with something tasty" },
 ];
+
+const FOLLOWUP_CHIPS = [
+  { label: "💰 Cheaper options", text: "Show cheaper options" },
+  { label: "🥬 Only veg", text: "Show only veg options" },
+  { label: "🛒 Place my order", text: "Please preview my order so I can place it" },
+];
+
+const POPULAR_CATEGORIES = [
+  { label: "🍚 Biryani", text: "Show me Biryani" },
+  { label: "🥘 Dosa", text: "Show me Dosa" },
+  { label: "🍕 Pizza", text: "Show me Pizza" },
+  { label: "🍔 Burgers", text: "Show me Burgers" },
+  { label: "🍛 Thali", text: "Show me Thali" },
+  { label: "🍰 Desserts", text: "Show me Desserts" },
+];
+
+const SAFETY_GUARDS = [
+  {
+    icon: "🛡️",
+    title: "Allergen guard",
+    desc: "Blocks dishes containing your allergens in backend code.",
+  },
+  {
+    icon: "💰",
+    title: "Budget guard",
+    desc: "Flags over-budget bills and asks before raising your limit.",
+  },
+  {
+    icon: "✅",
+    title: "Confirm before order",
+    desc: "Always previews exact address, mobile, and total before placing.",
+  },
+];
+
+function formatDisplayName(rawName) {
+  const clean = String(rawName || "").trim();
+  if (!clean || /^eval(\s+runner)?\s+user$/i.test(clean)) return "Guest";
+  return clean;
+}
+
+function getTimeSuggestionLine() {
+  const hour = new Date().getHours();
+  if (hour >= 5 && hour < 11) {
+    return "☀️ Good morning! Ready for warm idli, dosa, or a crisp breakfast?";
+  }
+  if (hour >= 11 && hour < 15) {
+    return "🍛 Lunchtime! How about a hearty thali, biryani, or comforting bowl?";
+  }
+  if (hour >= 15 && hour < 18) {
+    return "☕ Snack & chai time! Fancy crispy chaat, momos, or pav bhaji?";
+  }
+  if (hour >= 18 && hour < 23) {
+    return "🍽️ Dinner time! Let Genie find something warm and delicious tonight.";
+  }
+  return "🌙 Late-night cravings? Let's find something light and comforting.";
+}
 
 const BUDGET_CHIPS = [
   { label: "₹300", value: "300" },
@@ -213,41 +271,86 @@ export default function ChatWindow({
       <div className="chat-scroll" ref={scrollRef}>
         {messages.length === 0 && (
           <>
-            <div className="msg-row assistant">
-              <div className="avatar" aria-hidden="true">
-                🪔
+          <div className="welcome-hero" role="region" aria-label="Welcome to Twiggy Genie">
+            <div className="floating-foods" aria-hidden="true">
+              <span className="float-food f1">🍔</span>
+              <span className="float-food f2">🍕</span>
+              <span className="float-food f3">🍜</span>
+              <span className="float-food f4">🌮</span>
+              <span className="float-food f5">🍰</span>
+            </div>
+            <div className="welcome-hero-inner">
+              <div className="welcome-eyebrow">
+                🪔 Hi {formatDisplayName(user?.name)}!
+                {user?.city ? ` • ${user.city}` : ""}
               </div>
-              <div className="bubble greeting-bubble">
-                <p className="md-p">
-                  <strong>Hi {user?.name || "there"}! 👋</strong>
-                </p>
-                <p className="md-p">
-                  What are you craving today? I have{" "}
-                  <strong>{user?.diet || "tasty"}</strong> options ready in{" "}
-                  <strong>{user?.city || "your city"}</strong>.
-                </p>
+              <h2 className="welcome-title">Hungry? Tell Genie your craving.</h2>
+              <p className="welcome-time-line">{getTimeSuggestionLine()}</p>
+              {weather && (
+                <div className="weather-strip hero-weather">
+                  <span className="weather-chip">
+                    {WEATHER_ICONS[weather.condition] || "🌤️"} {weather.city}{" "}
+                    {weather.temperature}°C, {weather.condition}
+                  </span>
+                  <button
+                    type="button"
+                    className="suggestion-chip weather-suggest-btn"
+                    disabled={streaming}
+                    onClick={() =>
+                      submitMessage(
+                        `Suggest food based on the current weather in ${weather.city}`
+                      )
+                    }
+                  >
+                    Suggest for this weather
+                  </button>
+                </div>
+              )}
+              <div className="craving-grid">
+                {CRAVING_CHIPS.map((c) => (
+                  <button
+                    key={c.label}
+                    type="button"
+                    className="craving-chip"
+                    disabled={streaming}
+                    onClick={() => submitMessage(c.text)}
+                  >
+                    {c.label}
+                  </button>
+                ))}
               </div>
             </div>
-            {weather && (
-              <div className="weather-strip">
-                <span className="weather-chip">
-                  {WEATHER_ICONS[weather.condition] || "🌤️"} {weather.city}{" "}
-                  {weather.temperature}°C, {weather.condition}
-                </span>
+          </div>
+
+          <div className="welcome-section">
+            <div className="welcome-section-title">Popular categories</div>
+            <div className="popular-cats-row">
+              {POPULAR_CATEGORIES.map((cat) => (
                 <button
+                  key={cat.label}
                   type="button"
-                  className="suggestion-chip weather-suggest-btn"
+                  className="popular-cat-chip"
                   disabled={streaming}
-                  onClick={() =>
-                    submitMessage(
-                      `Suggest food based on the current weather in ${weather.city}`
-                    )
-                  }
+                  onClick={() => submitMessage(cat.text)}
                 >
-                  Suggest for this weather
+                  {cat.label}
                 </button>
-              </div>
-            )}
+              ))}
+            </div>
+          </div>
+
+          <div className="welcome-section">
+            <div className="welcome-section-title">How Genie keeps you safe</div>
+            <div className="safety-cards-grid">
+              {SAFETY_GUARDS.map((g) => (
+                <div key={g.title} className="safety-mini-card">
+                  <div className="safety-mini-icon" aria-hidden="true">{g.icon}</div>
+                  <div className="safety-mini-title">{g.title}</div>
+                  <div className="safety-mini-desc">{g.desc}</div>
+                </div>
+              ))}
+            </div>
+          </div>
           </>
         )}
 
@@ -280,6 +383,7 @@ export default function ChatWindow({
                     restaurantMap={restaurantMap}
                     lastCraving={lastCraving}
                     streaming={streaming}
+                    user={user}
                     onSendMessage={onSend}
                     onAddDish={onAddDish}
                     onPreviewDecision={onPreviewDecision}
@@ -290,15 +394,43 @@ export default function ChatWindow({
               {(msg.content || msg.streaming) && (
                 <div className="bubble">
                   {msg.role === "assistant" ? (
-                    <>
-                      <SimpleMarkdown text={transliterateToRoman(msg.content)} />
-                      {msg.streaming && <span className="typing-cursor" />}
-                    </>
+                    msg.streaming && !msg.content ? (
+                      <span className="cooking-indicator">
+                        <span className="cooking-pan" aria-hidden="true">🍳</span>{" "}
+                        Cooking up options...
+                      </span>
+                    ) : (
+                      <>
+                        <SimpleMarkdown text={transliterateToRoman(msg.content)} />
+                        {msg.streaming && <span className="typing-cursor" />}
+                      </>
+                    )
                   ) : (
                     transliterateToRoman(msg.content)
                   )}
                 </div>
               )}
+              {!streaming &&
+                msg.role === "assistant" &&
+                msg.id === lastAssistantId &&
+                msg.toolSteps?.some((s) =>
+                  ["search_restaurants", "search_dishes", "get_menu"].includes(s.tool) &&
+                  Array.isArray(s.data) &&
+                  s.data.length > 0
+                ) && (
+                  <div className="followup-chips">
+                    {FOLLOWUP_CHIPS.map((c) => (
+                      <button
+                        key={c.label}
+                        type="button"
+                        className="suggestion-chip followup-chip"
+                        onClick={() => submitMessage(c.text)}
+                      >
+                        {c.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
             </div>
           </div>
           );
@@ -365,17 +497,6 @@ export default function ChatWindow({
               ⭐ Order my usual
             </button>
           )}
-          {SUGGESTIONS.map((s) => (
-            <button
-              key={s}
-              type="button"
-              className="suggestion-chip"
-              disabled={streaming}
-              onClick={() => submitMessage(s)}
-            >
-              {s}
-            </button>
-          ))}
         </div>
       )}
 

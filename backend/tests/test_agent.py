@@ -235,6 +235,7 @@ async def test_agent_chat_fake_tool_calling_flow_and_token_forwarding():
 
     assert captured["token"] == token
     assert set(fake_llm.bound_tool_names) == EXPECTED_MCP_TOOLS | {
+        "save_city",
         "save_contact_details",
         "set_cart_quantity",
         "clear_cart",
@@ -251,7 +252,7 @@ async def test_agent_chat_fake_tool_calling_flow_and_token_forwarding():
 
 
 @pytest.mark.asyncio
-async def test_agent_chat_endpoint_with_fake_run_turn():
+async def test_agent_chat_endpoint_with_fake_run_turn(empty_session_factory):
     user = _make_user(203)
     token = create_access_token(user.id)
     captured: dict[str, Any] = {}
@@ -283,6 +284,9 @@ async def test_agent_chat_endpoint_with_fake_run_turn():
     app.dependency_overrides[get_db] = _override_db
     try:
         with patch("app.services.agent_service.build_llm", return_value=fake_llm), patch(
+            "app.services.agent_service.AsyncSessionLocal",
+            side_effect=empty_session_factory,
+        ), patch(
             "app.services.agent_service.Client",
             side_effect=lambda transport, timeout=60.0: _make_mcp_factory(captured)(
                 transport.headers["Authorization"].split()[1]
@@ -670,7 +674,7 @@ async def test_agent_stream_events_order_and_secret_redaction(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_agent_stream_endpoint_headers_and_sse(monkeypatch):
+async def test_agent_stream_endpoint_headers_and_sse(monkeypatch, empty_session_factory):
     import json
     from langchain_core.messages import AIMessageChunk
 
@@ -707,6 +711,9 @@ async def test_agent_stream_endpoint_headers_and_sse(monkeypatch):
     app.dependency_overrides[get_db] = _override_db
     try:
         with patch("app.routers.agent.build_llm", return_value=fake_llm), patch(
+            "app.services.agent_service.AsyncSessionLocal",
+            side_effect=empty_session_factory,
+        ), patch(
             "app.services.agent_service.Client",
             side_effect=lambda transport, timeout=60.0: _make_mcp_factory(captured)(
                 transport.headers["Authorization"].split()[1]
@@ -1028,17 +1035,21 @@ async def test_cart_patch_endpoint_auth_qty_remove_and_allergen():
     )
     store.add(CartItem(user_id=user.id, dish_id="D0005", restaurant_id="R085", quantity=2))
 
-    # Auth required
+    async def _override_db():
+        yield store
+
+    # Auth required (override get_db so dependency resolution never opens a real DB connection)
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        unauth = await client.patch("/api/cart/items/D0005", json={"quantity": 1})
-        assert unauth.status_code == 401
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            unauth = await client.patch("/api/cart/items/D0005", json={"quantity": 1})
+            assert unauth.status_code == 401
+    finally:
+        app.dependency_overrides.clear()
 
     async def _override_user():
         return user
-
-    async def _override_db():
-        yield store
 
     app.dependency_overrides[get_current_user] = _override_user
     app.dependency_overrides[get_db] = _override_db
@@ -2747,6 +2758,1975 @@ async def test_agent_add_to_cart_wrapper_fetches_full_cart_and_emits_data():
     assert add_ev["summary"] == "Cart: 1x Pav Bhaji (Special), total=Rs 138"
     assert add_ev["data"]["items"][0]["quantity"] == 1
     assert add_ev["data"]["total"] == 138
+
+
+def test_format_payload_for_llm_trims_restaurants_menu_and_dishes():
+    from app.services.agent_service import _format_payload_for_llm
+
+    long_desc = "Freshly cooked local favourites " * 8
+    restaurants = [
+        {
+            "id": f"R{i:03d}",
+            "name": f"Rest {i}",
+            "city": "Bengaluru",
+            "cuisine": "South Indian",
+            "description": long_desc,
+            "rating": 4.5,
+            "is_open": True,
+            "open_hours": "10:00-23:00",
+            "price_band": 2,
+            "lat": 12.97,
+            "lng": 77.59,
+            "distance_km": 2.4,
+            "eta_minutes": 25,
+        }
+        for i in range(8)
+    ]
+    trimmed_r = _format_payload_for_llm("search_restaurants", restaurants)
+    assert len(trimmed_r) == 5
+    assert set(trimmed_r[0].keys()) == {
+        "id", "name", "cuisine", "rating", "eta_minutes", "distance_km", "city", "description"
+    }
+    assert len(trimmed_r[0]["description"]) <= 100
+
+    dishes = [
+        {
+            "id": f"D{i:03d}",
+            "restaurant_id": "R001",
+            "restaurant_name": "Rest 1",
+            "restaurant_city": "Bengaluru",
+            "distance_km": 2.4,
+            "eta_minutes": 25,
+            "name": f"Dish {i}",
+            "price": 150 + i,
+            "veg_type": "veg" if i % 2 == 0 else "nonveg",
+            "allergens": ["peanut"] if i == 1 else [],
+            "spice_level": 2,
+            "description": "Very long description " * 10,
+            "prep_minutes": 15,
+            "rating": 4.5,
+        }
+        for i in range(20)
+    ]
+    trimmed_m = _format_payload_for_llm("get_menu", dishes)
+    assert isinstance(trimmed_m, dict)
+    assert len(trimmed_m["dishes"]) == 15
+    assert trimmed_m["note"] == "showing 15 of 20, ask for more"
+    assert set(trimmed_m["dishes"][0].keys()) == {
+        "id", "name", "price", "veg", "allergens", "spice_level"
+    }
+
+    trimmed_sd = _format_payload_for_llm("search_dishes", dishes)
+    assert isinstance(trimmed_sd, dict)
+    assert len(trimmed_sd["dishes"]) == 15
+    assert trimmed_sd["note"] == "showing 15 of 20, ask for more"
+    assert "description" not in trimmed_sd["dishes"][0]
+
+
+def test_agent_cache_key_isolates_user_diet_and_allergens():
+    from app.services.agent_service import _make_user_cache_key
+
+    u_veg_peanut = _make_user(1, city="Bengaluru")
+    u_veg_peanut.diet = "veg"
+    u_veg_peanut.allergens = ["peanuts"]
+
+    u_nonveg_none = _make_user(2, city="Bengaluru")
+    u_nonveg_none.diet = "nonveg"
+    u_nonveg_none.allergens = []
+
+    u_veg_peanut_alt = _make_user(3, city="Bengaluru")
+    u_veg_peanut_alt.diet = "veg"
+    u_veg_peanut_alt.allergens = ["peanut"]  # normalized equal to "peanuts"
+
+    args = {"query": "dosa"}
+    k1 = _make_user_cache_key("search_dishes", u_veg_peanut, args)
+    k2 = _make_user_cache_key("search_dishes", u_nonveg_none, args)
+    k3 = _make_user_cache_key("search_dishes", u_veg_peanut_alt, args)
+
+    assert k1 != k2  # Safety: veg+peanut NEVER shares cache with nonveg
+    assert k1 == k3  # Normalized allergen matches cleanly
+
+    u_mumbai = _make_user(4, city="Mumbai")
+    assert _make_user_cache_key("search_dishes", u_mumbai, args) != k1
+
+
+@pytest.mark.asyncio
+async def test_duplicate_tool_call_guard_within_turn():
+    call_counts = {"search_restaurants": 0}
+
+    class _CountingMCPClient(_FakeMCPClient):
+        async def call_tool(self, name: str, args: dict[str, Any]) -> _FakeCallResult:
+            if name == "search_restaurants":
+                call_counts["search_restaurants"] += 1
+            return await super().call_tool(name, args)
+
+    captured: dict[str, Any] = {}
+
+    @asynccontextmanager
+    async def _counting_factory(token: str):
+        yield _CountingMCPClient(token, captured)
+
+    fake_llm = _FakeLLM(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"name": "search_restaurants", "args": {"veg_only": True, "limit": 3}, "id": "dup_1", "type": "tool_call"},
+                    {"name": "search_restaurants", "args": {"veg_only": True, "limit": 3}, "id": "dup_2", "type": "tool_call"},
+                ],
+            ),
+            AIMessage(content="Found Chaat Hub 1!"),
+        ]
+    )
+
+    result = await run_agent_turn(
+        db=_mock_db(),
+        user=_make_user(850),
+        user_token="tok-850",
+        message="veg food",
+        session_id="sess-dup-guard",
+        mcp_url="http://127.0.0.1:8000/mcp",
+        llm=fake_llm,
+        mcp_client_factory=_counting_factory,
+    )
+
+    assert call_counts["search_restaurants"] == 1
+    assert len(result.tool_calls) == 2
+    assert "(cached)" in result.tool_calls[1].result_summary
+
+
+def test_history_capped_at_last_10_messages_and_drops_orphan_tool_msg():
+    from langchain_core.messages import HumanMessage
+
+    from app.services.agent_service import _slice_history
+
+    msgs: list[Any] = [HumanMessage(content=f"msg-{i}") for i in range(18)]
+    sliced = _slice_history(msgs)
+    assert len(sliced) == 10
+    assert sliced[0].content == "msg-8"
+    assert sliced[-1].content == "msg-17"
+
+    # Leading orphan ToolMessage dropped cleanly after slicing
+    with_orphan = [
+        *[HumanMessage(content=f"h-{i}") for i in range(6)],
+        ToolMessage(content="orphan", tool_call_id="c0"),
+        *[HumanMessage(content=f"t-{i}") for i in range(9)],
+    ]
+    sliced_orphan = _slice_history(with_orphan)
+    assert not isinstance(sliced_orphan[0], ToolMessage)
+    assert len(sliced_orphan) == 9
+
+    # Single long tool-calling turn (>10 msgs, HumanMessage at index 0): keeps active turn intact
+    long_turn: list[Any] = [HumanMessage(content="order 6 paneer")]
+    for i in range(5):
+        long_turn.append(AIMessage(content="", tool_calls=[{"id": f"c{i}", "name": "search_dishes", "args": {}}]))
+        long_turn.append(ToolMessage(content="ok", tool_call_id=f"c{i}"))
+    sliced_long = _slice_history(long_turn)
+    assert isinstance(sliced_long[0], HumanMessage)
+    assert len(sliced_long) == 11
+
+
+@pytest.mark.asyncio
+async def test_place_order_rejects_duplicate_confirmation_id():
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi import HTTPException
+
+    from app.models.order import OrderConfirmation
+    from app.services import order_service
+
+    conf = OrderConfirmation(
+        id="dup-conf-123",
+        user_id=101,
+        cart_hash="abc",
+        total=200,
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        used_at=datetime.now(timezone.utc),  # already used!
+    )
+
+    class _UsedConfDB:
+        async def execute(self, stmt):
+            return SimpleNamespace(scalar_one_or_none=lambda: conf)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await order_service.place_order(_UsedConfDB(), _make_user(101), "dup-conf-123")
+    assert exc_info.value.status_code == 400
+    assert "already used" in str(exc_info.value.detail).lower()
+
+
+def test_format_turn_timing_log_structured():
+    from app.services.agent_service import _format_turn_timing_log
+
+    line = _format_turn_timing_log(
+        total_s=4.2,
+        llm_calls=2,
+        llm_time_s=3.8,
+        tool_calls=2,
+        tool_time_s=0.3,
+        model="gemini-3.1-flash-lite",
+        input_tokens=10268,
+        output_tokens=189,
+    )
+    assert "turn_timing total=4.20s" in line
+    assert "llm_calls=2" in line
+    assert "llm_time=3.80s" in line
+    assert "tools=2" in line
+    assert "tool_time=0.30s" in line
+    assert "model=gemini-3.1-flash-lite" in line
+    assert "in_tokens=10268" in line
+    assert "out_tokens=189" in line
+
+    stream_line = _format_turn_timing_log(
+        total_s=1.0,
+        llm_calls=1,
+        llm_time_s=0.9,
+        tool_calls=0,
+        tool_time_s=0.0,
+        model="gemini-3.5-flash-lite",
+        stream=True,
+    )
+    assert stream_line.startswith("turn_timing_stream ")
+    assert "in_tokens=na out_tokens=na" in stream_line
+
+
+@pytest.mark.asyncio
+async def test_high_value_order_requires_confirm_high_value():
+    from fastapi import HTTPException
+
+    from app.models.cart import CartItem
+    from app.models.order import Order, OrderConfirmation
+    from app.models.restaurant import Dish, Restaurant
+    from app.models.user import User
+    from app.services import order_service
+
+    user = User(
+        id=777,
+        email="hv777@example.com",
+        hashed_password="x",
+        name="HV User",
+        city="Bengaluru",
+        diet="veg",
+        allergens=["peanut"],
+        budget=3000,
+        address="12 MG Road, Bengaluru",
+        mobile="9876543210",
+    )
+    rest = Restaurant(
+        id="R025",
+        name="Dosa Co 25",
+        city="Bengaluru",
+        cuisine="North Indian",
+        description="Fresh.",
+        lat=12.97,
+        lng=77.59,
+        rating=4.5,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    dish = Dish(
+        id="D0621",
+        restaurant_id="R025",
+        name="Paneer Butter Masala (Regular)",
+        veg_type="veg",
+        jain_friendly=False,
+        spice_level=2,
+        allergens=["dairy"],
+        price=409,
+        prep_minutes=20,
+        rating=4.5,
+    )
+    cart_item = CartItem(
+        id=1,
+        user_id=user.id,
+        restaurant_id="R025",
+        dish_id="D0621",
+        quantity=6,  # 6 * 409 = 2454 (> 2000, < 3000 budget)
+    )
+
+    saved_confs: dict[str, OrderConfirmation] = {}
+    saved_orders: list[Order] = []
+
+    class _HVDB:
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "FROM order_confirmations" in sql:
+                params = stmt.compile().params
+                cid = next((str(v) for v in params.values() if isinstance(v, str)), "")
+                return SimpleNamespace(scalar_one_or_none=lambda: saved_confs.get(cid))
+            if "FROM cart_items" in sql:
+                return SimpleNamespace(all=lambda: [(cart_item, dish, rest)])
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        def add(self, obj):
+            if isinstance(obj, OrderConfirmation):
+                saved_confs[obj.id] = obj
+            elif isinstance(obj, Order):
+                obj.id = 99
+                saved_orders.append(obj)
+
+        async def scalar(self, stmt):
+            return None
+
+        async def flush(self):
+            pass
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+        async def delete(self, obj):
+            pass
+
+    db = _HVDB()
+
+    # Without confirm_high_value -> blocked with 400
+    with pytest.raises(HTTPException) as exc_info:
+        await order_service.preview_order(db, user, confirm_high_value=False)
+    assert exc_info.value.status_code == 400
+    assert "2000" in str(exc_info.value.detail)
+
+    # With confirm_high_value=True -> preview succeeds, returns confirmation_id, then place_order succeeds
+    preview = await order_service.preview_order(db, user, confirm_high_value=True)
+    assert preview.total == 2454
+    assert preview.requires_high_value_confirmation is True
+
+    placed = await order_service.place_order(db, user, preview.confirmation_id)
+    assert placed.total == 2454
+    assert placed.status == "PLACED"
+    assert placed.order_code.startswith("TG-")
+
+
+def test_run_evals_summary_splits_rate_limited_vs_clean_latency():
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "run_evals.py"
+    spec = importlib.util.spec_from_file_location("run_evals", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sample = [
+        {"verdict": "PASS", "tool_call_count": 2, "latency_seconds": 3.0, "rate_limited": False, "usage": {"requests": 3, "tokens_available": False}},
+        {"verdict": "PASS", "tool_call_count": 2, "latency_seconds": 5.0, "rate_limited": False, "usage": {"requests": 3, "tokens_available": False}},
+        {"verdict": "PASS", "tool_call_count": 3, "latency_seconds": 40.0, "rate_limited": True, "usage": {"requests": 5, "tokens_available": False}},
+    ]
+    summary = mod.build_summary(sample)
+    assert summary["clean_intent_count"] == 2
+    assert summary["clean_avg_latency_seconds"] == 4.0
+    assert summary["rate_limited_intent_count"] == 1
+    assert summary["rate_limited_avg_latency_seconds"] == 40.0
+    assert summary["avg_latency_seconds"] == 16.0
+
+
+def test_phase13_prompt_and_llm_tool_description_safety():
+    from app.services.agent_service import GENIE_SYSTEM_PROMPT, _LLM_MCP_TOOL_DESCRIPTIONS
+
+    p = GENIE_SYSTEM_PROMPT.lower()
+    assert "never a restaurant name" in p
+    assert "do not call view_cart unless" in p
+
+    expected_tools = {
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "view_cart",
+        "preview_order",
+        "place_order",
+        "track_order",
+        "cancel_order",
+    }
+    assert set(_LLM_MCP_TOOL_DESCRIPTIONS.keys()) == expected_tools
+    assert "data only" in _LLM_MCP_TOOL_DESCRIPTIONS["search_restaurants"].lower()
+    assert "never a name" in _LLM_MCP_TOOL_DESCRIPTIONS["get_menu"].lower()
+    assert "include_unsafe" in _LLM_MCP_TOOL_DESCRIPTIONS["get_menu"]
+    assert "rs 2000" in _LLM_MCP_TOOL_DESCRIPTIONS["preview_order"].lower()
+    assert "confirm_high_value" in _LLM_MCP_TOOL_DESCRIPTIONS["preview_order"]
+    assert "order_code" in _LLM_MCP_TOOL_DESCRIPTIONS["track_order"]
+
+
+@pytest.mark.asyncio
+async def test_gemini_timeout_falls_back_and_both_timeout_returns_friendly_reply():
+    import httpx
+    from langchain_core.messages import AIMessage
+
+    from app.services import agent_service as ag
+
+    ag.reset_primary_exhausted()
+
+    class _TimeoutLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            raise httpx.ReadTimeout("request timed out")
+
+    class _OkFallbackLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            return AIMessage(content="Recovered on fallback.")
+
+    @asynccontextmanager
+    async def _empty_mcp_factory(_token):
+        client = AsyncMock()
+        client.list_tools = AsyncMock(return_value=[])
+        yield client
+
+    primary = _TimeoutLLM()
+    fallback = _OkFallbackLLM()
+    usage: dict[str, Any] = {}
+    res = await ag.run_agent_turn(
+        db=_mock_db(),
+        user=_make_user(551),
+        user_token="tok",
+        message="hi",
+        session_id="s-to-1",
+        mcp_url="http://127.0.0.1:8000/mcp",
+        llm=primary,
+        fallback_llm=fallback,
+        mcp_client_factory=_empty_mcp_factory,
+        usage_collector=usage,
+    )
+    assert res.reply == "Recovered on fallback."
+    assert primary.calls == 1
+    assert fallback.calls == 1
+    # Transient timeout must NOT mark primary exhausted for 1h cooldown
+    assert ag.is_primary_exhausted() is False
+    assert usage.get("timed_out") is True
+    assert not usage.get("rate_limited")
+
+    # Both primary and fallback time out -> friendly message, no exception, max 2 calls
+    primary2 = _TimeoutLLM()
+    fallback2 = _TimeoutLLM()
+    res2 = await ag.run_agent_turn(
+        db=_mock_db(),
+        user=_make_user(552),
+        user_token="tok",
+        message="hi",
+        session_id="s-to-2",
+        mcp_url="http://127.0.0.1:8000/mcp",
+        llm=primary2,
+        fallback_llm=fallback2,
+        mcp_client_factory=_empty_mcp_factory,
+    )
+    assert res2.reply == ag.TIMEOUT_REPLY
+    assert primary2.calls == 1
+    assert fallback2.calls == 1
+
+
+def test_run_evals_clean_latency_excludes_error_intents():
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "run_evals.py"
+    spec = importlib.util.spec_from_file_location("run_evals", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    sample = [
+        {"verdict": "PASS", "tool_call_count": 2, "latency_seconds": 23.43, "rate_limited": False, "usage": {"requests": 4, "tokens_available": False}},
+        {"verdict": "ERROR", "tool_call_count": 0, "latency_seconds": 30.07, "rate_limited": False, "usage": {"requests": 0, "tokens_available": False}},
+        {"verdict": "PASS", "tool_call_count": 2, "latency_seconds": 32.88, "rate_limited": True, "usage": {"requests": 2, "tokens_available": False}},
+    ]
+    summary = mod.build_summary(sample)
+    assert summary["error"] == 1
+    assert summary["fail"] == 0
+    assert summary["clean_intent_count"] == 1
+    assert summary["clean_avg_latency_seconds"] == 23.43
+    assert summary["rate_limited_intent_count"] == 1
+    assert summary["rate_limited_avg_latency_seconds"] == 32.88
+    assert summary["error_intent_count"] == 1
+    assert summary["error_avg_latency_seconds"] == 30.07
+
+
+@pytest.mark.asyncio
+async def test_restaurants_endpoint_uses_group_by_min_prep_minutes():
+    from app.models.restaurant import Restaurant
+
+    rest = Restaurant(
+        id="R010",
+        name="Fast Kitchen",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.97,
+        lng=77.59,
+        rating=4.5,
+        open_hours="09:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    executed_sqls: list[str] = []
+
+    class _PrepDB:
+        async def execute(self, stmt):
+            sql = str(stmt)
+            executed_sqls.append(sql)
+            if "FROM restaurants" in sql:
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [rest]))
+            if "min(" in sql.lower() and "group by" in sql.lower():
+                return SimpleNamespace(all=lambda: [("R010", 12)])
+            raise AssertionError(f"Unexpected dish bulk-load query: {sql}")
+
+    async def _override_db():
+        yield _PrepDB()
+
+    app.dependency_overrides[get_db] = _override_db
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get("/api/restaurants?city=Bengaluru")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert len(data) == 1
+            assert data[0]["id"] == "R010"
+            assert data[0]["name"] == "Fast Kitchen"
+            # prep=12 + default travel=15 (no auth user_city) -> 27
+            assert data[0]["eta_minutes"] == 27
+            assert any("min(" in s.lower() and "group by" in s.lower() for s in executed_sqls)
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_search_dishes_sql_limit_and_list_orders_limit():
+    from app.services import order_service, restaurant_service
+
+    captured_dish_sql: list[str] = []
+
+    class _CapDB:
+        async def execute(self, stmt):
+            compiled = stmt.compile()
+            captured_dish_sql.append(str(compiled))
+            params = compiled.params
+            # Verify SQL LIMIT cap is applied (max(limit*10, 100) = 100 for limit=8)
+            if "LIMIT" in str(compiled).upper():
+                assert any(v == 100 for v in params.values())
+            return SimpleNamespace(all=lambda: [], scalars=lambda: SimpleNamespace(all=lambda: []))
+
+    await restaurant_service.search_dishes(
+        _CapDB(),
+        city="Bengaluru",
+        query="dosa",
+        user_diet="veg",
+        user_allergens=["peanut"],
+        limit=8,
+    )
+    assert captured_dish_sql
+    assert "LIMIT" in captured_dish_sql[0].upper()
+
+    captured_orders_params: list[dict[str, Any]] = []
+
+    class _OrdersLimitDB:
+        async def execute(self, stmt):
+            compiled = stmt.compile()
+            captured_orders_params.append(dict(compiled.params))
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+    await order_service.list_orders(_OrdersLimitDB(), _make_user(601))
+    assert any(v == 20 for v in captured_orders_params[-1].values())
+
+    await order_service.list_orders(_OrdersLimitDB(), _make_user(601), limit=3)
+    assert any(v == 3 for v in captured_orders_params[-1].values())
+
+
+@pytest.mark.asyncio
+async def test_health_and_health_db_endpoints(monkeypatch):
+    import app.main as main_mod
+
+    class _OkCtx:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def execute(self, stmt):
+            return 1
+
+    monkeypatch.setattr(main_mod, "AsyncSessionLocal", lambda: _OkCtx())
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r_health = await client.get("/health")
+        assert r_health.status_code == 200
+        assert r_health.json() == {"status": "ok"}
+
+        r_db = await client.get("/health/db")
+        assert r_db.status_code == 200
+        assert r_db.json() == {"status": "ok", "database": "ok"}
+
+    class _FailCtx:
+        async def __aenter__(self):
+            raise RuntimeError("db down")
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setattr(main_mod, "AsyncSessionLocal", lambda: _FailCtx())
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        r_db_fail = await client.get("/health/db")
+        assert r_db_fail.status_code == 503
+        assert r_db_fail.json() == {"status": "error", "database": "unreachable"}
+
+
+@pytest.mark.asyncio
+async def test_agent_releases_db_session_during_slow_llm_call(monkeypatch):
+    import asyncio
+
+    from langchain_core.messages import AIMessage
+
+    from app.services import agent_service as ag
+
+    in_use = 0
+    max_in_use_during_llm = -1
+    opened_count = 0
+
+    class _CountingSessionCtx:
+        async def __aenter__(self):
+            nonlocal in_use, opened_count
+            in_use += 1
+            opened_count += 1
+            return self
+
+        async def __aexit__(self, *args):
+            nonlocal in_use
+            in_use -= 1
+            return False
+
+        async def execute(self, stmt):
+            return SimpleNamespace(all=lambda: [], scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        async def get(self, model, pk):
+            return None
+
+    class _SlowLLM:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            nonlocal max_in_use_during_llm
+            max_in_use_during_llm = max(max_in_use_during_llm, in_use)
+            await asyncio.sleep(0.02)
+            return AIMessage(content="All good!")
+
+    @asynccontextmanager
+    async def _empty_mcp_factory(_token):
+        client = AsyncMock()
+        client.list_tools = AsyncMock(return_value=[])
+        yield client
+
+    monkeypatch.setattr(ag, "AsyncSessionLocal", lambda: _CountingSessionCtx())
+    res = await ag.run_agent_turn(
+        db=None,
+        user=_make_user(808),
+        user_token="tok",
+        message="hello",
+        session_id="s-release-db",
+        mcp_url="http://127.0.0.1:8000/mcp",
+        llm=_SlowLLM(),
+        mcp_client_factory=_empty_mcp_factory,
+    )
+    assert res.reply == "All good!"
+    assert opened_count >= 1
+    assert max_in_use_during_llm == 0
+    assert in_use == 0
+
+
+@pytest.mark.asyncio
+async def test_search_dishes_pushes_diet_budget_and_finds_safe_dish_past_50():
+    from app.models.restaurant import Dish, Restaurant
+    from app.services import restaurant_service
+
+    rest = Restaurant(
+        id="R010",
+        name="Safe Spot",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.97,
+        lng=77.59,
+        rating=4.5,
+        open_hours="09:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    rows = []
+    # Top 55 dishes contain user's restricted allergen ("peanut")
+    for i in range(55):
+        rows.append(
+            (
+                Dish(
+                    id=f"D-BAD-{i}",
+                    restaurant_id="R010",
+                    name=f"Peanut Dish {i}",
+                    veg_type="veg",
+                    jain_friendly=False,
+                    spice_level=1,
+                    allergens=["peanut"],
+                    price=150,
+                    prep_minutes=15,
+                    rating=4.9,
+                ),
+                rest,
+            )
+        )
+    # 56th dish (beyond old cap 50!) is completely safe
+    rows.append(
+        (
+            Dish(
+                id="D-SAFE-56",
+                restaurant_id="R010",
+                name="Safe Idli",
+                veg_type="veg",
+                jain_friendly=True,
+                spice_level=1,
+                allergens=[],
+                price=120,
+                prep_minutes=10,
+                rating=4.1,
+            ),
+            rest,
+        )
+    )
+
+    captured_sql: list[str] = []
+
+    class _SafeFilterDB:
+        async def execute(self, stmt):
+            sql = str(stmt.compile())
+            captured_sql.append(sql)
+            return SimpleNamespace(all=lambda: rows)
+
+    results = await restaurant_service.search_dishes(
+        _SafeFilterDB(),
+        city="Bengaluru",
+        user_diet="veg",
+        user_allergens=["peanut"],
+        user_budget=300,
+        limit=8,
+    )
+    assert captured_sql
+    low_sql = captured_sql[0].lower()
+    # Diet & budget filters pushed into SQL WHERE
+    assert "dishes.veg_type" in low_sql
+    assert "dishes.price <=" in low_sql
+    assert [r["id"] for r in results] == ["D-SAFE-56"]
+
+
+@pytest.mark.asyncio
+async def test_agent_and_eval_token_rate_limits():
+    from app.services.rate_limit import TokenBucketLimiter, agent_user_limiter, eval_token_ip_limiter
+
+    # Unit check on bucket refill & burst
+    tb = TokenBucketLimiter(rate_per_minute=20, burst=5)
+    for _ in range(5):
+        ok, _ = tb.allow("user:1", now=100.0)
+        assert ok is True
+    ok, retry_after = tb.allow("user:1", now=100.0)
+    assert ok is False
+    assert retry_after >= 1
+    # After 3s -> 1 token refilled (20/60 = 0.333/s)
+    ok_refill, _ = tb.allow("user:1", now=103.5)
+    assert ok_refill is True
+
+    # Endpoint check: /api/agent/chat returns 429 before invoking run_agent_turn
+    agent_user_limiter.clear()
+    eval_token_ip_limiter.clear()
+    user = _make_user(899)
+    app.dependency_overrides[get_current_user] = lambda: user
+    called = 0
+
+    async def _fake_turn(**kwargs):
+        nonlocal called
+        called += 1
+        return SimpleNamespace(reply="ok", session_id="s", tool_calls=[])
+
+    try:
+        with patch("app.routers.agent.run_agent_turn", side_effect=_fake_turn):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                headers = {"Authorization": "Bearer fake-tok"}
+                for _ in range(5):
+                    r = await client.post("/api/agent/chat", json={"message": "hi"}, headers=headers)
+                    assert r.status_code == 200
+                r_rl = await client.post("/api/agent/chat", json={"message": "hi"}, headers=headers)
+                assert r_rl.status_code == 429
+                assert "Retry-After" in r_rl.headers
+                assert called == 5  # zero extra LLM call on 429!
+    finally:
+        agent_user_limiter.clear()
+        app.dependency_overrides.clear()
+
+    # /api/eval/token per-IP burst 20, 21st -> 429
+    class _FakeEvalDB:
+        def add(self, obj):
+            obj.id = 1
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    async def _override_eval_db():
+        yield _FakeEvalDB()
+
+    app.dependency_overrides[get_db] = _override_eval_db
+    try:
+        with patch("app.routers.eval_token.hash_password", return_value="fake-hash"):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                headers = {"X-Forwarded-For": "203.0.113.10"}
+                body = {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500}
+                for _ in range(20):
+                    r = await client.post("/api/eval/token", json=body, headers=headers)
+                    assert r.status_code == 200
+                r_21 = await client.post("/api/eval/token", json=body, headers=headers)
+                assert r_21.status_code == 429
+                assert "Retry-After" in r_21.headers
+    finally:
+        eval_token_ip_limiter.clear()
+        app.dependency_overrides.clear()
+
+
+def test_cache_lru_caps_at_500_entries():
+    from app.services import agent_service as ag
+    from app.services import weather_service as ws
+
+    ag.clear_agent_caches()
+    ws.clear_weather_cache()
+
+    for i in range(550):
+        ag._set_ttl_cache(ag._search_cache, f"s-{i}", i)
+        ag._set_ttl_cache(ag._menu_cache, f"m-{i}", i)
+    assert len(ag._search_cache) == 500
+    assert len(ag._menu_cache) == 500
+    # Oldest entries evicted
+    assert "s-0" not in ag._search_cache
+    assert "s-549" in ag._search_cache
+    ag.clear_agent_caches()
+
+
+@pytest.mark.asyncio
+async def test_add_to_cart_retries_on_integrity_error_race():
+    from sqlalchemy.exc import IntegrityError
+
+    from app.models.cart import CartItem
+    from app.models.restaurant import Dish, Restaurant
+    from app.services import cart_service
+
+    user = _make_user(707)
+    rest = Restaurant(
+        id="R010",
+        name="Fast Spot",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.97,
+        lng=77.59,
+        rating=4.5,
+        open_hours="09:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    dish = Dish(
+        id="D010",
+        restaurant_id="R010",
+        name="Dosa",
+        veg_type="veg",
+        jain_friendly=False,
+        spice_level=1,
+        allergens=[],
+        price=120,
+        prep_minutes=10,
+        rating=4.5,
+    )
+    raced_row = CartItem(
+        id=1,
+        user_id=user.id,
+        restaurant_id="R010",
+        dish_id="D010",
+        quantity=1,
+    )
+
+    commit_calls = 0
+    rolled_back = False
+
+    class _RaceDB:
+        def __init__(self):
+            self.phase = 0
+
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "FROM dishes" in sql:
+                return SimpleNamespace(first=lambda: (dish, rest))
+            if "FROM cart_items" in sql:
+                self.phase += 1
+                # First check: cart looks empty (concurrent tab hasn't committed yet)
+                # Retry after IntegrityError rollback: competing tab's row now exists!
+                rows = [] if self.phase == 1 else [raced_row]
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: rows))
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        def add(self, obj):
+            pass
+
+        async def commit(self):
+            nonlocal commit_calls
+            commit_calls += 1
+            if commit_calls == 1:
+                raise IntegrityError("INSERT", {}, Exception("uq_cart_items_user_dish"))
+
+        async def rollback(self):
+            nonlocal rolled_back
+            rolled_back = True
+
+        async def refresh(self, obj):
+            pass
+
+    item = await cart_service.add_to_cart(_RaceDB(), user, "D010", 2)
+    assert rolled_back is True
+    assert commit_calls == 2
+    assert item.quantity == 3  # 1 existing + 2 retried!
+
+
+@pytest.mark.asyncio
+async def test_load_live_state_db_error_marks_unavailable_and_never_claims_empty():
+    from app.services import agent_service as ag
+
+    class _FailingDB:
+        async def execute(self, stmt):
+            raise RuntimeError("DB connection lost")
+
+    cart, latest_order, recent_orders, cart_unavail, orders_unavail = await ag._load_live_state(
+        _FailingDB(),
+        _make_user(901),
+    )
+    assert cart is None
+    assert latest_order is None
+    assert recent_orders == []
+    assert cart_unavail is True
+    assert orders_unavail is True
+
+    ctx = ag._format_user_context(
+        _make_user(901),
+        cart=cart,
+        latest_order=latest_order,
+        recent_orders=recent_orders,
+        cart_unavailable=cart_unavail,
+        orders_unavailable=orders_unavail,
+    )
+    assert "Cart is empty" not in ctx
+    assert "UNKNOWN" in ctx
+    assert "view_cart" in ctx
+    assert "track_order" in ctx
+
+
+@pytest.mark.asyncio
+async def test_gemini_500_falls_back_and_both_500_returns_friendly_reply():
+    from langchain_core.messages import AIMessage
+
+    from app.services import agent_service as ag
+
+    ag.reset_primary_exhausted()
+
+    class _Error500LLM:
+        def __init__(self):
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            raise RuntimeError("InternalServerError: 500 backend failure")
+
+    class _OkLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            return AIMessage(content="Fallback worked cleanly.")
+
+    @asynccontextmanager
+    async def _empty_mcp_factory(_token):
+        client = AsyncMock()
+        client.list_tools = AsyncMock(return_value=[])
+        yield client
+
+    p1 = _Error500LLM()
+    f1 = _OkLLM()
+    res1 = await ag.run_agent_turn(
+        db=_mock_db(),
+        user=_make_user(902),
+        user_token="tok",
+        message="hi",
+        session_id="s-500-1",
+        mcp_url="http://127.0.0.1:8000/mcp",
+        llm=p1,
+        fallback_llm=f1,
+        mcp_client_factory=_empty_mcp_factory,
+    )
+    assert res1.reply == "Fallback worked cleanly."
+    assert p1.calls == 1
+    assert f1.calls == 1
+    # 500 must NOT trigger the 1h 429 cooldown
+    assert ag.is_primary_exhausted() is False
+
+    # Both primary and fallback raise 500 -> friendly retry reply (no HTTP 502)
+    p2 = _Error500LLM()
+    f2 = _Error500LLM()
+    res2 = await ag.run_agent_turn(
+        db=_mock_db(),
+        user=_make_user(903),
+        user_token="tok",
+        message="hi",
+        session_id="s-500-2",
+        mcp_url="http://127.0.0.1:8000/mcp",
+        llm=p2,
+        fallback_llm=f2,
+        mcp_client_factory=_empty_mcp_factory,
+    )
+    assert res2.reply == ag.LLM_ERROR_REPLY
+    assert "InternalServerError" not in res2.reply
+    assert p2.calls == 1
+    assert f2.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_connection_failure_returns_friendly_reply_not_502():
+    from app.services import agent_service as ag
+
+    @asynccontextmanager
+    async def _broken_mcp_factory(_token):
+        raise ConnectionRefusedError("MCP server down")
+        yield  # pragma: no cover
+
+    res = await ag.run_agent_turn(
+        db=_mock_db(),
+        user=_make_user(904),
+        user_token="tok",
+        message="show restaurants",
+        session_id="s-mcp-down",
+        mcp_url="http://127.0.0.1:8000/mcp",
+        llm=_FakeLLM([]),
+        mcp_client_factory=_broken_mcp_factory,
+    )
+    assert res.reply == ag.MCP_UNAVAILABLE_REPLY
+    assert "temporarily unavailable" in res.reply.lower()
+
+    events = [
+        ev
+        async for ev in ag.stream_agent_turn(
+            db=_mock_db(),
+            user=_make_user(904),
+            user_token="tok",
+            message="show restaurants",
+            session_id="s-mcp-down-stream",
+            mcp_url="http://127.0.0.1:8000/mcp",
+            llm=_FakeStreamingLLM([]),
+            mcp_client_factory=_broken_mcp_factory,
+        )
+    ]
+    assert events[-1]["type"] == "done"
+    assert events[-1]["reply"] == ag.MCP_UNAVAILABLE_REPLY
+
+
+def test_checkpointer_prunes_oldest_inactive_and_protects_active_thread():
+    from app.services import agent_service as ag
+
+    ag.clear_checkpointer_threads()
+    try:
+        # Mark thread "t-0" active (in-flight turn) so it must NEVER be evicted
+        ag._touch_and_prune_threads("t-0", max_threads=3)
+        # Complete 3 more threads (t-1, t-2, t-3) -> max_threads=3
+        for i in (1, 2, 3):
+            tid = f"t-{i}"
+            ag._touch_and_prune_threads(tid, max_threads=3)
+            ag._release_active_thread(tid)
+
+        # t-0 is active so it MUST remain; t-1 (oldest inactive) was evicted!
+        assert "t-0" in ag._thread_last_used
+        assert "t-1" not in ag._thread_last_used
+        assert "t-2" in ag._thread_last_used
+        assert "t-3" in ag._thread_last_used
+        assert len(ag._thread_last_used) == 3
+
+        # Release t-0, then touch t-4 -> t-2 (oldest inactive now) is evicted
+        ag._release_active_thread("t-0")
+        ag._touch_and_prune_threads("t-4", max_threads=3)
+        ag._release_active_thread("t-4")
+        assert "t-2" not in ag._thread_last_used
+        assert "t-4" in ag._thread_last_used
+        assert len(ag._thread_last_used) == 3
+    finally:
+        ag.clear_checkpointer_threads()
+
+
+def test_model_indexes_defined():
+    from app.models.order import Order
+    from app.models.restaurant import Dish, Restaurant
+
+    r_idx = {idx.name for idx in Restaurant.__table__.indexes}
+    d_idx = {idx.name for idx in Dish.__table__.indexes}
+    o_idx = {idx.name for idx in Order.__table__.indexes}
+
+    assert "ix_restaurants_city_open_rating" in r_idx
+    assert "ix_dishes_rest_veg_price" in d_idx
+    assert "ix_orders_user_placed_at" in o_idx
+
+
+def test_compute_suggested_budget_rounding():
+    from app.services.agent_service import compute_suggested_budget
+
+    assert compute_suggested_budget(576) == 600
+    assert compute_suggested_budget(600) == 600
+    assert compute_suggested_budget(601) == 700
+    assert compute_suggested_budget(501) == 600
+    assert compute_suggested_budget(100) == 100
+
+
+@pytest.mark.asyncio
+async def test_over_budget_preview_error_includes_total_budget_and_suggestion():
+    import json
+    from fastmcp.exceptions import ToolError
+    from langchain_core.messages import AIMessage
+
+    from app.services import agent_service as ag
+
+    seen_messages: list[Any] = []
+
+    class _InspectLLM:
+        def __init__(self):
+            self.step = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.step += 1
+            seen_messages.append(messages)
+            if self.step == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "p1", "name": "preview_order", "args": {}, "type": "tool_call"}
+                    ],
+                )
+            return AIMessage(
+                content="Your bill is Rs 576, above your Rs 500 budget. Shall I increase your budget to Rs 600 and continue?"
+            )
+
+    @asynccontextmanager
+    async def _over_budget_mcp_factory(_token):
+        client = AsyncMock()
+        client.list_tools = AsyncMock(
+            return_value=[
+                SimpleNamespace(
+                    name="preview_order",
+                    description="Preview order.",
+                    input_schema={"type": "object", "properties": {}},
+                )
+            ]
+        )
+
+        async def _call_tool(name, args):
+            raise ToolError("Budget violation: order total Rs 576 exceeds budget of Rs 500")
+
+        client.call_tool = AsyncMock(side_effect=_call_tool)
+        yield client
+
+    res = await ag.run_agent_turn(
+        db=_mock_db(),
+        user=_make_user(915),
+        user_token="tok",
+        message="preview my order",
+        session_id="s-budget-suggest",
+        mcp_url="http://127.0.0.1:8000/mcp",
+        llm=_InspectLLM(),
+        mcp_client_factory=_over_budget_mcp_factory,
+    )
+    assert "600" in res.reply
+    tool_msgs = [m for m in seen_messages[1] if isinstance(m, ToolMessage)]
+    assert len(tool_msgs) == 1
+    payload = json.loads(tool_msgs[0].content)
+    assert payload["total"] == 576
+    assert payload["budget"] == 500
+    assert payload["suggested_budget"] == 600
+    assert "save_budget(suggested_budget)" in ag.GENIE_SYSTEM_PROMPT
+    assert "budget yes is NOT order yes" in ag.GENIE_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_demo_token_empty_payload_has_no_defaults_and_save_city_works():
+    import json
+    from app.models.user import User
+    from app.services import agent_service as ag
+
+    created_users: list[User] = []
+
+    class _FakeEvalDB:
+        def add(self, obj):
+            obj.id = 42
+            created_users.append(obj)
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    async def _override_eval_db():
+        yield _FakeEvalDB()
+
+    app.dependency_overrides[get_db] = _override_eval_db
+    try:
+        with patch("app.routers.eval_token.hash_password", return_value="fake-hash"):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                r = await client.post("/api/eval/token", json={})
+                assert r.status_code == 200
+                assert "token" in r.json()
+    finally:
+        app.dependency_overrides.clear()
+
+    assert len(created_users) == 1
+    demo_u = created_users[0]
+    assert demo_u.city is None
+    assert demo_u.diet is None
+    assert demo_u.allergens == []
+    assert demo_u.budget is None
+
+    # Aliases normalize cleanly; unsupported cities rejected honestly
+    assert ag.normalize_city_name("Bombay") == "Mumbai"
+    assert ag.normalize_city_name("Bangalore") == "Bengaluru"
+    assert ag.normalize_city_name("Madras") == "Chennai"
+    assert ag.normalize_city_name("Jaipur") is None
+
+    # save_city updates profile for valid alias and rejects unsupported city without mutating
+    class _ProfileDB:
+        async def execute(self, stmt):
+            return SimpleNamespace(all=lambda: [], scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        async def get(self, model, pk):
+            return None
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    recorded: list[Any] = []
+    tool = ag._make_save_city_tool(_ProfileDB(), demo_u, recorded, [])
+
+    bad_res = json.loads(await tool.ainvoke({"city": "Jaipur"}))
+    assert "only serve" in bad_res["error"].lower() or "serve only" in bad_res["error"].lower()
+    assert demo_u.city is None
+    assert len(bad_res["supported_cities"]) == 6
+
+    ok_res = json.loads(await tool.ainvoke({"city": "Bombay"}))
+    assert ok_res["city"] == "Mumbai"
+    assert demo_u.city == "Mumbai"
+
+    # Prompt contains strict city-first rule
+    assert "do NOT call search_restaurants or search_dishes before city is known" in ag.GENIE_SYSTEM_PROMPT
+    assert "Never assume a city" in ag.GENIE_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_city_not_set_blocks_agent_search_dishes_weather_and_mcp(monkeypatch):
+    import json
+    from fastmcp.exceptions import ToolError
+    from app.mcp_server import server as mcp_srv
+    from app.models.restaurant import Restaurant
+    from app.models.user import User
+    from app.services import agent_service as ag
+
+    unset_user = User(
+        id=950,
+        email="nocity@eval.local",
+        hashed_password="h",
+        name="NoCity",
+        city=None,
+        diet=None,
+        allergens=[],
+        budget=None,
+    )
+
+    # 1. Agent search_restaurants wrapper blocks when user.city is unset & no city arg
+    mcp_called = False
+
+    class _MockClient:
+        async def call_tool(self, name, args):
+            nonlocal mcp_called
+            mcp_called = True
+            return SimpleNamespace(structured_content={"result": []}, data=[])
+
+    recorded: list[Any] = []
+    sr_tool = ag._make_mcp_tool(
+        mcp_client=_MockClient(),
+        tool_name="search_restaurants",
+        description="Search restaurants",
+        input_schema={"type": "object", "properties": {"query": {"type": "string"}, "city": {"type": "string"}}},
+        recorded_calls=recorded,
+        secrets=[],
+        user=unset_user,
+    )
+    res_sr = json.loads(await sr_tool.ainvoke({"query": "dosa"}))
+    assert res_sr["error"] == "CITY_NOT_SET"
+    assert "Mumbai" in res_sr["message"]
+    assert mcp_called is False
+
+    # 2. Agent search_dishes blocks with CITY_NOT_SET (zero DB query)
+    sd_tool = ag._make_search_dishes_tool(_mock_db(), unset_user, recorded, [])
+    res_sd = json.loads(await sd_tool.ainvoke({"query": "dosa"}))
+    assert res_sd["error"] == "CITY_NOT_SET"
+
+    # 3. Agent get_weather_suggestion skips Open-Meteo and returns CITY_NOT_SET
+    wx_tool = ag._make_get_weather_suggestion_tool(unset_user, recorded, [])
+    res_wx = json.loads(await wx_tool.ainvoke({}))
+    assert res_wx["error"] == "CITY_NOT_SET"
+
+    # 4. After save_city Mumbai, search_dishes queries Mumbai only
+    class _MumbaiDB:
+        def __init__(self):
+            self.cities_queried: list[Any] = []
+
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "FROM restaurants" in sql or "JOIN restaurants" in sql:
+                params = stmt.compile().params
+                self.cities_queried.extend(v for v in params.values() if isinstance(v, str))
+            return SimpleNamespace(all=lambda: [], scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    mdb = _MumbaiDB()
+    sc_tool = ag._make_save_city_tool(mdb, unset_user, recorded, [])
+    saved = json.loads(await sc_tool.ainvoke({"city": "Mumbai"}))
+    assert saved["city"] == "Mumbai"
+    assert unset_user.city == "Mumbai"
+
+    sd_mumbai = ag._make_search_dishes_tool(mdb, unset_user, recorded, [])
+    await sd_mumbai.ainvoke({"query": "pav bhaji"})
+    assert "mumbai" in [c.lower() for c in mdb.cities_queried]
+
+    # 5. Direct MCP search_restaurants without city arg + unset profile raises CITY_NOT_SET
+    no_city_mcp_user = User(
+        id=951,
+        email="mcp-nocity@eval.local",
+        hashed_password="h",
+        name="MCPNoCity",
+        city=None,
+        diet=None,
+        allergens=[],
+        budget=None,
+    )
+    mumbai_rest = Restaurant(
+        id="R099",
+        name="Marine Spice",
+        city="Mumbai",
+        cuisine="Seafood",
+        description="Fresh.",
+        lat=19.08,
+        lng=72.88,
+        rating=4.5,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+
+    class _FakeMCPSessionCtx:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def execute(self, stmt):
+            sql = str(stmt)
+            if "FROM restaurants" in sql:
+                params = stmt.compile().params
+                assert any(str(v).lower() == "mumbai" for v in params.values())
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [mumbai_rest]))
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+    monkeypatch.setattr(mcp_srv, "AsyncSessionLocal", lambda: _FakeMCPSessionCtx())
+    monkeypatch.setattr(mcp_srv, "_authenticate", AsyncMock(return_value=no_city_mcp_user))
+
+    with pytest.raises(ToolError) as exc_info:
+        await mcp_srv.search_restaurants(query="spice")
+    assert "CITY_NOT_SET" in str(exc_info.value)
+
+    found = await mcp_srv.search_restaurants(query="spice", city="Mumbai")
+    assert len(found) == 1
+    assert found[0].city == "Mumbai"
+
+
+@pytest.mark.asyncio
+async def test_mobile_validation_invalid_mobile_and_preview_matches_saved():
+    import json
+    from app.models.cart import CartItem
+    from app.models.order import OrderConfirmation
+    from app.models.restaurant import Dish, Restaurant
+    from app.models.user import User
+    from app.schemas.auth import normalize_indian_mobile
+    from app.services import agent_service as ag, order_service
+
+    # Normalization rules
+    assert normalize_indian_mobile("98765 43210") == "9876543210"
+    assert normalize_indian_mobile("+91 9876543210") == "9876543210"
+    assert normalize_indian_mobile("91-98765-43210") == "9876543210"
+
+    with pytest.raises(ValueError):
+        normalize_indian_mobile("17896 3214")
+    with pytest.raises(ValueError):
+        normalize_indian_mobile("1234567890")
+
+    user = User(
+        id=960,
+        email="mob960@eval.local",
+        hashed_password="h",
+        name="MobUser",
+        city="Bengaluru",
+        diet="veg",
+        allergens=[],
+        budget=1000,
+        address="12 MG Road, Bengaluru",
+        mobile=None,
+    )
+
+    class _MobDB:
+        async def execute(self, stmt):
+            return SimpleNamespace(all=lambda: [], scalars=lambda: SimpleNamespace(all=lambda: []))
+
+        async def get(self, model, pk):
+            return user
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    recorded: list[Any] = []
+    tool = ag._make_save_contact_tool(_MobDB(), user, recorded, [])
+
+    # 9-digit invalid input -> INVALID_MOBILE, received_digits=9, profile unchanged
+    bad9 = json.loads(await tool.ainvoke({"mobile": "17896 3214"}))
+    assert bad9["error"] == "INVALID_MOBILE"
+    assert bad9["received_digits"] == 9
+    assert user.mobile is None
+
+    # 10-digit starting with 1 -> INVALID_MOBILE, received_digits=10, profile unchanged
+    bad_start = json.loads(await tool.ainvoke({"mobile": "1234567890"}))
+    assert bad_start["error"] == "INVALID_MOBILE"
+    assert bad_start["received_digits"] == 10
+    assert user.mobile is None
+
+    # Valid mobile saved cleanly as 10 digits
+    ok_res = await tool.ainvoke({"mobile": "+91 98765 43210"})
+    assert "ERROR" not in ok_res
+    assert user.mobile == "9876543210"
+
+    # Preview delivery_mobile matches saved profile mobile digit-for-digit
+    rest = Restaurant(
+        id="R010",
+        name="Test Kitchen",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.97,
+        lng=77.59,
+        rating=4.5,
+        open_hours="09:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    dish = Dish(
+        id="D010",
+        restaurant_id="R010",
+        name="Dosa",
+        veg_type="veg",
+        jain_friendly=False,
+        spice_level=1,
+        allergens=[],
+        price=120,
+        prep_minutes=10,
+        rating=4.5,
+    )
+    ci = CartItem(id=1, user_id=user.id, restaurant_id="R010", dish_id="D010", quantity=1)
+
+    class _PrevDB:
+        async def execute(self, stmt):
+            return SimpleNamespace(all=lambda: [(ci, dish, rest)])
+
+        def add(self, obj):
+            if isinstance(obj, OrderConfirmation):
+                obj.id = obj.id or "cid-1"
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    preview = await order_service.preview_order(_PrevDB(), user)
+    assert preview.delivery_mobile == user.mobile == "9876543210"
+    assert preview.mobile_missing is False
+
+
+def test_fuzzy_suggest_for_misspelled_dishes_and_cities():
+    from app.services import restaurant_service
+
+    cities = ["Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune"]
+    assert "Mumbai" in restaurant_service.fuzzy_suggest("Mumbay", cities, cutoff=0.55)
+    assert "Bengaluru" in restaurant_service.fuzzy_suggest("Bengluru", cities, cutoff=0.55)
+
+    dishes = ["Pav Bhaji", "Masala Dosa", "Paneer Butter Masala", "Veg Biryani"]
+    assert "Pav Bhaji" in restaurant_service.fuzzy_suggest("pao bhaaji", dishes, cutoff=0.55)
+    assert "Masala Dosa" in restaurant_service.fuzzy_suggest("masla dosaa", dishes, cutoff=0.55)
+    assert restaurant_service.fuzzy_suggest("zzzzzzzz", dishes, cutoff=0.55) == []
+
+
+def test_delivery_name_helpers_and_user_context():
+    from app.schemas.auth import is_missing_delivery_name, normalize_delivery_name
+    from app.services import agent_service as ag
+
+    for missing in (None, "", "   ", "Guest", "guest", "Eval User", "  eval user ", "Eval Runner User"):
+        assert is_missing_delivery_name(missing) is True
+
+    assert is_missing_delivery_name("Rohan Sharma") is False
+    assert is_missing_delivery_name("Priya") is False
+
+    assert normalize_delivery_name("  Rohan   Sharma  ") == "Rohan Sharma"
+    for bad in (None, "", " ", "A", "12345", "Rohan1", "Rohan@S", "Guest", "Eval User", "Eval Runner User"):
+        with pytest.raises(ValueError):
+            normalize_delivery_name(bad)
+
+    eval_user = _make_user(970)
+    eval_user.name = "Eval User"
+    ctx_missing = ag._format_user_context(eval_user)
+    assert "Delivery name saved: no" in ctx_missing
+    assert "Eval User" not in ctx_missing
+
+    real_user = _make_user(971)
+    real_user.name = "Priya Verma"
+    ctx_present = ag._format_user_context(real_user)
+    assert "Delivery name saved: yes (Priya Verma)" in ctx_present
+
+
+@pytest.mark.asyncio
+async def test_preview_order_blocks_missing_name_and_lists_only_missing_fields():
+    import json
+
+    from app.services import agent_service as ag
+
+    # 1. Fresh demo (Eval User, no address, no mobile) -> NAME_MISSING with all 3
+    demo_user = _make_user(972)
+    demo_user.name = "Eval User"
+    demo_user.address = None
+    demo_user.mobile = None
+
+    mcp_mock = AsyncMock()
+    tool = ag._make_mcp_tool(
+        mcp_mock,
+        "preview_order",
+        "Preview order.",
+        {"type": "object", "properties": {"confirm_high_value": {"type": "boolean", "default": False}}},
+        [],
+        [],
+        user=demo_user,
+    )
+    res_all = json.loads(await tool.ainvoke({}))
+    assert res_all["error"] == "NAME_MISSING"
+    assert res_all["message"] == "Ask user for full delivery name before preview."
+    assert res_all["missing_fields"] == ["name", "address", "mobile"]
+    mcp_mock.call_tool.assert_not_called()
+
+    # 2. Guest with mobile saved, name & address missing -> NAME_MISSING with name + address
+    partial_user = _make_user(973)
+    partial_user.name = "Guest"
+    partial_user.address = None
+    partial_user.mobile = "9876543210"
+    tool2 = ag._make_mcp_tool(
+        mcp_mock,
+        "preview_order",
+        "Preview order.",
+        {"type": "object", "properties": {}},
+        [],
+        [],
+        user=partial_user,
+    )
+    res_partial = json.loads(await tool2.ainvoke({}))
+    assert res_partial["error"] == "NAME_MISSING"
+    assert res_partial["missing_fields"] == ["name", "address"]
+    mcp_mock.call_tool.assert_not_called()
+
+    # 3. Empty name with address & mobile saved -> NAME_MISSING for both preview_order and place_order
+    only_name_user = _make_user(974)
+    only_name_user.name = ""
+    only_name_user.address = "12 MG Road, Bengaluru"
+    only_name_user.mobile = "9876543210"
+    tool3 = ag._make_mcp_tool(
+        mcp_mock,
+        "preview_order",
+        "Preview order.",
+        {"type": "object", "properties": {}},
+        [],
+        [],
+        user=only_name_user,
+    )
+    res_name = json.loads(await tool3.ainvoke({}))
+    assert res_name["error"] == "NAME_MISSING"
+    assert res_name["missing_fields"] == ["name"]
+    place_tool = ag._make_mcp_tool(
+        mcp_mock,
+        "place_order",
+        "Place order.",
+        {"type": "object", "properties": {"confirmation_id": {"type": "string"}}, "required": ["confirmation_id"]},
+        [],
+        [],
+        user=only_name_user,
+    )
+    res_place = json.loads(await place_tool.ainvoke({"confirmation_id": "any-id"}))
+    assert res_place["error"] == "NAME_MISSING"
+    mcp_mock.call_tool.assert_not_called()
+
+    # 4. Real signup name passes straight through to MCP preview_order
+    real_user = _make_user(975)
+    real_user.name = "Priya Verma"
+    real_user.address = "12 MG Road, Bengaluru"
+    real_user.mobile = "9876543210"
+    mcp_mock.call_tool.return_value = _FakeCallResult(
+        {
+            "confirmation_id": "cid-secret",
+            "restaurant_id": "R010",
+            "restaurant_name": "Test Kitchen",
+            "items": [],
+            "total": 120,
+            "eta_minutes": 20,
+            "delivery_name": "Priya Verma",
+            "delivery_address": "12 MG Road, Bengaluru",
+            "delivery_mobile": "9876543210",
+            "name_missing": False,
+            "address_missing": False,
+            "mobile_missing": False,
+            "requires_high_value_confirmation": False,
+        }
+    )
+    tool4 = ag._make_mcp_tool(
+        mcp_mock,
+        "preview_order",
+        "Preview order.",
+        {"type": "object", "properties": {}},
+        [],
+        [],
+        user=real_user,
+    )
+    res_ok = json.loads(await tool4.ainvoke({}))
+    assert res_ok["delivery_name"] == "Priya Verma"
+    assert res_ok["name_missing"] is False
+    mcp_mock.call_tool.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_save_contact_name_validation_and_preview_response():
+    import json
+
+    from fastapi import HTTPException
+
+    from app.models.cart import CartItem
+    from app.models.order import OrderConfirmation
+    from app.models.restaurant import Dish, Restaurant
+    from app.services import agent_service as ag
+    from app.services import order_service
+
+    user = User(
+        id=976,
+        email="name976@eval.local",
+        hashed_password="h",
+        name="Guest",
+        city="Bengaluru",
+        diet="veg",
+        allergens=[],
+        budget=1000,
+        address="12 MG Road, Bengaluru",
+        mobile="9876543210",
+    )
+
+    class _NameDB:
+        async def get(self, model, pk):
+            return user
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    contact_tool = ag._make_save_contact_tool(_NameDB(), user, [], [])
+
+    for bad_name in ("A", "1234", "Rohan@1", "Guest", "Eval User", "   "):
+        bad_res = json.loads(
+            await contact_tool.ainvoke({"name": bad_name, "address": "Should Not Save"})
+        )
+        assert bad_res["error"] == "INVALID_NAME"
+        assert user.name == "Guest"
+        assert user.address == "12 MG Road, Bengaluru"
+
+    rest = Restaurant(
+        id="R010",
+        name="Test Kitchen",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.97,
+        lng=77.59,
+        rating=4.5,
+        open_hours="09:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    dish = Dish(
+        id="D010",
+        restaurant_id="R010",
+        name="Dosa",
+        veg_type="veg",
+        jain_friendly=False,
+        spice_level=1,
+        allergens=[],
+        price=120,
+        prep_minutes=10,
+        rating=4.5,
+    )
+    ci = CartItem(id=1, user_id=user.id, restaurant_id="R010", dish_id="D010", quantity=1)
+
+    class _PrevDB:
+        def __init__(self):
+            self.added = []
+
+        async def execute(self, stmt):
+            return SimpleNamespace(all=lambda: [(ci, dish, rest)])
+
+        def add(self, obj):
+            self.added.append(obj)
+            if isinstance(obj, OrderConfirmation):
+                obj.id = obj.id or "cid-name"
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    # Name "Guest" -> preview_order and place_order BOTH blocked with NAME_MISSING
+    prev_db = _PrevDB()
+    with pytest.raises(HTTPException) as exc_guest:
+        await order_service.preview_order(prev_db, user)
+    assert exc_guest.value.status_code == 400
+    assert exc_guest.value.detail == {
+        "error": "NAME_MISSING",
+        "message": "Ask user for full delivery name before preview.",
+    }
+    assert prev_db.added == []
+
+    # Name empty -> preview_order and place_order BOTH blocked with NAME_MISSING
+    user.name = ""
+    with pytest.raises(HTTPException) as exc_empty_prev:
+        await order_service.preview_order(prev_db, user)
+    assert exc_empty_prev.value.detail["error"] == "NAME_MISSING"
+    with pytest.raises(HTTPException) as exc_empty_place:
+        await order_service.place_order(prev_db, user, "cid-name")
+    assert exc_empty_place.value.status_code == 400
+    assert exc_empty_place.value.detail == {
+        "error": "NAME_MISSING",
+        "message": "Ask user for full delivery name before preview.",
+    }
+
+    # Save valid name "Suraj Kumar" -> preview succeeds and delivery_name == "Suraj Kumar"
+    ok_res = json.loads(await contact_tool.ainvoke({"name": "  Suraj   Kumar  "}))
+    assert "name" in ok_res["saved"]
+    assert user.name == "Suraj Kumar"
+
+    prev_ok = await order_service.preview_order(prev_db, user)
+    assert prev_ok.name_missing is False
+    assert prev_ok.delivery_name == "Suraj Kumar"
+
+    ev_data = ag._build_tool_event_data("preview_order", prev_ok.model_dump(), [])
+    assert ev_data["delivery_name"] == "Suraj Kumar"
+    assert ev_data["name_missing"] is False
+    assert "confirmation_id" not in ev_data
+
+
+@pytest.mark.asyncio
+async def test_eval_token_name_defaults_guest_and_custom_name():
+    from fastapi import HTTPException
+
+    from app.models.cart import CartItem
+    from app.models.order import OrderConfirmation
+    from app.models.restaurant import Dish, Restaurant
+    from app.routers.eval_token import DEFAULT_EVAL_NAME
+    from app.services import order_service
+
+    created_users: list[User] = []
+
+    class _FakeEvalDB:
+        def add(self, obj):
+            created_users.append(obj)
+
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            if obj.id is None:
+                obj.id = 900 + len(created_users)
+
+    async def _override_eval_db():
+        yield _FakeEvalDB()
+
+    app.dependency_overrides[get_db] = _override_eval_db
+    try:
+        with patch("app.routers.eval_token.hash_password", return_value="fake-hash"):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                # 1. No name -> default valid name (not Guest / Eval User)
+                r_default = await client.post(
+                    "/api/eval/token",
+                    json={"city": "Bengaluru", "address": "12 MG Road", "mobile": "9876543210"},
+                )
+                assert r_default.status_code == 200
+
+                # 2. Explicit Guest (demo frontend)
+                r_guest = await client.post("/api/eval/token", json={"name": "Guest"})
+                assert r_guest.status_code == 200
+
+                # 3. Explicit real name
+                r_named = await client.post(
+                    "/api/eval/token",
+                    json={"name": "  Priya   Verma  ", "city": "Bengaluru"},
+                )
+                assert r_named.status_code == 200
+
+                # 4. Invalid name rejected with 422
+                r_bad = await client.post("/api/eval/token", json={"name": "123"})
+                assert r_bad.status_code == 422
+    finally:
+        app.dependency_overrides.clear()
+
+    u_default, u_guest, u_named = created_users
+    assert u_default.name == DEFAULT_EVAL_NAME
+    assert u_guest.name == "Guest"
+    assert u_named.name == "Priya Verma"
+
+    rest = Restaurant(
+        id="R010",
+        name="Test Kitchen",
+        city="Bengaluru",
+        cuisine="South Indian",
+        description="Fresh.",
+        lat=12.97,
+        lng=77.59,
+        rating=4.5,
+        open_hours="09:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    dish = Dish(
+        id="D010",
+        restaurant_id="R010",
+        name="Dosa",
+        veg_type="veg",
+        jain_friendly=False,
+        spice_level=1,
+        allergens=[],
+        price=120,
+        prep_minutes=10,
+        rating=4.5,
+    )
+
+    def _prev_db_for(u: User):
+        ci = CartItem(id=1, user_id=u.id, restaurant_id="R010", dish_id="D010", quantity=1)
+
+        class _PrevDB:
+            async def execute(self, stmt):
+                return SimpleNamespace(all=lambda: [(ci, dish, rest)])
+
+            def add(self, obj):
+                if isinstance(obj, OrderConfirmation):
+                    obj.id = obj.id or "cid-eval"
+
+            async def commit(self):
+                pass
+
+            async def refresh(self, obj):
+                pass
+
+        return _PrevDB()
+
+    # Eval token with no name -> preview succeeds with default valid delivery_name
+    prev_default = await order_service.preview_order(_prev_db_for(u_default), u_default)
+    assert prev_default.delivery_name == DEFAULT_EVAL_NAME
+    assert prev_default.name_missing is False
+    assert prev_default.delivery_address == "12 MG Road"
+    assert prev_default.delivery_mobile == "9876543210"
+
+    # Demo token with name="Guest" -> preview blocked NAME_MISSING
+    with pytest.raises(HTTPException) as exc_guest:
+        await order_service.preview_order(_prev_db_for(u_guest), u_guest)
+    assert exc_guest.value.status_code == 400
+    assert exc_guest.value.detail["error"] == "NAME_MISSING"
+
+    # Eval token with name="Priya Verma" -> preview shows Priya Verma
+    prev_named = await order_service.preview_order(_prev_db_for(u_named), u_named)
+    assert prev_named.delivery_name == "Priya Verma"
+    assert prev_named.name_missing is False
+
+
+@pytest.mark.asyncio
+async def test_mcp_authenticate_rejects_missing_and_invalid_token():
+    from app.mcp_server import server as mcp_srv
+
+    fake_session = AsyncMock()
+
+    # Missing Authorization header
+    with patch.object(mcp_srv, "get_http_headers", return_value={}):
+        with pytest.raises(ToolError, match="Authentication required"):
+            await mcp_srv._authenticate(fake_session)
+
+    # Non-Bearer header
+    with patch.object(mcp_srv, "get_http_headers", return_value={"authorization": "Basic abc123"}):
+        with pytest.raises(ToolError, match="Authentication required"):
+            await mcp_srv._authenticate(fake_session)
+
+    # Invalid / expired JWT
+    with patch.object(mcp_srv, "get_http_headers", return_value={"authorization": "Bearer not-a-real-jwt"}):
+        with pytest.raises(ToolError, match="Authentication failed"):
+            await mcp_srv._authenticate(fake_session)
+
 
 
 

@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 from jose import JWTError, jwt
@@ -68,9 +69,10 @@ async def get_user_by_id(session: AsyncSession, user_id: int) -> User | None:
 
 
 async def create_user(session: AsyncSession, data: SignupRequest) -> User:
+    hashed = await asyncio.to_thread(hash_password, data.password)
     user = User(
         email=_normalize_email(data.email),
-        hashed_password=hash_password(data.password),
+        hashed_password=hashed,
         name=data.name.strip(),
         city=data.city,
         diet=normalize_diet(data.diet),
@@ -121,6 +123,9 @@ async def authenticate_user(
     user = await get_user_by_email(session, email)
     if user is None:
         return None
-    if not verify_password(password, user.hashed_password):
+    password_ok = await asyncio.to_thread(
+        verify_password, password, user.hashed_password
+    )
+    if not password_ok:
         return None
     return user

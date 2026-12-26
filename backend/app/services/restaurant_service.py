@@ -1,3 +1,4 @@
+import difflib
 import math
 from collections.abc import Sequence
 
@@ -5,7 +6,7 @@ from sqlalchemy import exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.restaurant import Dish, Restaurant
-from app.services.guardrail_service import get_dish_unsafe_reason
+from app.services.guardrail_service import get_dish_unsafe_reason, normalize_diet
 
 MAX_LIMIT = 100
 MAX_TRAVEL_MINUTES = 180
@@ -97,6 +98,30 @@ async def search_restaurants(
     return list(result.scalars().all())
 
 
+def fuzzy_suggest(
+    query: str,
+    candidates: Sequence[str],
+    *,
+    cutoff: float = 0.6,
+    max_results: int = 3,
+) -> list[str]:
+    """Return close case-insensitive matches for a potentially misspelled dish/city name."""
+    cleaned = (query or "").strip()
+    if not cleaned or not candidates:
+        return []
+    by_lower: dict[str, str] = {}
+    for c in candidates:
+        if c and c.strip():
+            by_lower.setdefault(c.strip().lower(), c.strip())
+    matches = difflib.get_close_matches(
+        cleaned.lower(),
+        list(by_lower.keys()),
+        n=max_results,
+        cutoff=cutoff,
+    )
+    return [by_lower[m] for m in matches]
+
+
 def compute_distance_km(
     restaurant: Restaurant,
     user_city: str | None,
@@ -115,8 +140,13 @@ def compute_eta(
     restaurant: Restaurant,
     user_city: str | None,
     dishes: Sequence[Dish],
+    *,
+    min_prep_minutes: int | None = None,
 ) -> int:
-    prep = min((int(d.prep_minutes) for d in dishes), default=15)
+    if min_prep_minutes is not None:
+        prep = int(min_prep_minutes)
+    else:
+        prep = min((int(d.prep_minutes) for d in dishes), default=15)
 
     center = (
         CITY_CENTERS.get(user_city.strip().lower())
@@ -282,6 +312,26 @@ async def search_dishes(
         stmt = stmt.where(Dish.spice_level >= min_spice)
     if max_spice is not None:
         stmt = stmt.where(Dish.spice_level <= max_spice)
+
+    # Push diet & budget filters into SQL WHERE before capping so safe dishes
+    # are not displaced by diet/price-incompatible rows. Allergen checks stay in Python.
+    norm_diet = normalize_diet(user_diet)
+    if norm_diet == "veg":
+        stmt = stmt.where(Dish.veg_type == "veg")
+    elif norm_diet == "jain":
+        stmt = stmt.where(Dish.veg_type == "veg", Dish.jain_friendly.is_(True))
+    elif norm_diet == "egg":
+        stmt = stmt.where(Dish.veg_type.in_(("veg", "egg")))
+
+    if user_budget is not None and not include_over_budget:
+        stmt = stmt.where(Dish.price <= user_budget)
+
+    # Bound city-wide scan before Python allergen filtering.
+    sql_cap = max(safe_limit * 10, 100)
+    stmt = (
+        stmt.order_by(Dish.rating.desc(), Dish.price.asc(), Dish.id.asc())
+        .limit(sql_cap)
+    )
 
     rows = (await session.execute(stmt)).all()
     if not rows:

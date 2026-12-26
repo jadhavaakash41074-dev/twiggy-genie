@@ -51,6 +51,11 @@ const TOOL_LABELS = {
     done: "📍 Saved delivery details",
     detail: "Saved delivery details",
   },
+  save_city: {
+    running: "🏙️ Updating your city...",
+    done: "🏙️ Updated your city",
+    detail: "Updated your city",
+  },
   set_cart_quantity: {
     running: "✏️ Updating item quantity...",
     done: "✏️ Updated item quantity",

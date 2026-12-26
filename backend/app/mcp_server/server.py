@@ -1,5 +1,7 @@
 from collections import defaultdict
 
+import json
+
 from fastapi import HTTPException
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
@@ -60,14 +62,26 @@ async def search_restaurants(
     min_rating: float | None = None,
     query: str | None = None,
     limit: int = 10,
+    city: str | None = None,
 ) -> list[RestaurantOut]:
     safe_limit = min(max(limit, 1), MCP_MAX_SEARCH_LIMIT)
     async with AsyncSessionLocal() as session:
         user = await _authenticate(session)
+        # Profile city always takes precedence when set; never silently search all cities.
+        effective_city = (
+            user.city.strip()
+            if (user.city and user.city.strip())
+            else (city.strip() if city and city.strip() else None)
+        )
+        if not effective_city:
+            raise ToolError(
+                "CITY_NOT_SET: Ask user which city they are in before searching. "
+                "Supported cities: Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune."
+            )
         try:
             restaurants = await restaurant_service.search_restaurants(
                 session,
-                city=user.city,
+                city=effective_city,
                 cuisine=cuisine,
                 veg_only=veg_only,
                 max_price=max_price,
@@ -105,10 +119,10 @@ async def search_restaurants(
                 price_band=r.price_band,
                 lat=r.lat,
                 lng=r.lng,
-                distance_km=restaurant_service.compute_distance_km(r, user.city),
+                distance_km=restaurant_service.compute_distance_km(r, effective_city),
                 eta_minutes=restaurant_service.compute_eta(
                     r,
-                    user.city,
+                    effective_city,
                     dishes_by_rest[r.id],
                 ),
             )
@@ -232,11 +246,12 @@ async def view_cart() -> CartOut:
 @mcp.tool(
     description=(
         "Preview the current cart as a pending order and issue a confirmation_id (valid for 5 minutes). "
-        "Re-validates all diet, allergen, open-restaurant, city, and budget guardrails. "
+        "Re-validates all diet, allergen, open-restaurant, city, and budget guardrails, and requires a real delivery name "
+        "(returns NAME_MISSING if empty, Guest, or Eval User). "
         "Returns confirmation_id, items, total (integer rupees), eta_minutes (minutes), "
-        "delivery_address, address_missing, mobile_missing, expires_at, and requires_high_value_confirmation. "
+        "delivery_name, delivery_address, delivery_mobile, name_missing, address_missing, mobile_missing, expires_at, and requires_high_value_confirmation. "
         "IMPORTANT: Always show this preview to the user and wait for explicit 'yes' before calling place_order. "
-        "If address_missing or mobile_missing is true, ask the user for those delivery details first. "
+        "If name_missing, address_missing, or mobile_missing is true, ask the user for those delivery details first. "
         "If the order total exceeds Rs 2000, this call fails unless confirm_high_value=true; "
         "ask the user again and only retry with confirm_high_value=true after the user explicitly agrees. "
         "Does not clear the cart or place an order. Requires Authorization Bearer JWT."
@@ -252,7 +267,8 @@ async def preview_order(confirm_high_value: bool = False) -> PreviewResponse:
                 confirm_high_value=confirm_high_value,
             )
         except HTTPException as exc:
-            raise ToolError(str(exc.detail)) from None
+            detail = json.dumps(exc.detail) if isinstance(exc.detail, dict) else str(exc.detail)
+            raise ToolError(detail) from None
 
 
 @mcp.tool(
@@ -260,7 +276,7 @@ async def preview_order(confirm_high_value: bool = False) -> PreviewResponse:
         "Place an order using a valid, unexpired confirmation_id returned by preview_order. "
         "IMPORTANT: Only call this tool AFTER calling preview_order and receiving explicit confirmation from the user. "
         "Never invent or guess a confirmation_id. "
-        "Backend rejects missing, invalid, expired, reused, or stale (cart-changed) confirmations, "
+        "Backend rejects missing, invalid, expired, reused, or stale (cart-changed) confirmations, missing delivery name (NAME_MISSING), "
         "and re-validates all guardrails and budget rules. "
         "Creates the order with status PLACED and clears the cart. Returns OrderOut. "
         "Requires Authorization Bearer JWT."
@@ -272,7 +288,8 @@ async def place_order(confirmation_id: str) -> OrderOut:
         try:
             return await order_service.place_order(session, user, confirmation_id)
         except HTTPException as exc:
-            raise ToolError(str(exc.detail)) from None
+            detail = json.dumps(exc.detail) if isinstance(exc.detail, dict) else str(exc.detail)
+            raise ToolError(detail) from None
 
 
 @mcp.tool(

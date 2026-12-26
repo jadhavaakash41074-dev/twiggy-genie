@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { updateMeApi } from "../api/client.js";
+import { validateIndianMobile } from "../utils/mobile.js";
 import OrderHistoryList from "./OrderHistoryList.jsx";
 
 const CITIES = ["Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune"];
@@ -40,6 +41,11 @@ export default function ProfileModal({
   async function handleSubmit(e) {
     e.preventDefault();
     setError("");
+    const mobCheck = validateIndianMobile(mobile);
+    if (!mobCheck.valid) {
+      setError(mobCheck.error);
+      return;
+    }
     setSaving(true);
     try {
       const payload = {
@@ -49,7 +55,7 @@ export default function ProfileModal({
         allergens,
         budget: budget ? Number(budget) : null,
         address: address.trim() || null,
-        mobile: mobile.trim() || null,
+        mobile: mobCheck.value,
       };
       const updated = await updateMeApi(token, payload);
       onSaved(updated);

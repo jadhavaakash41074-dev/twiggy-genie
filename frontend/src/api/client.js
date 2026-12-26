@@ -28,12 +28,7 @@ export async function createDemoToken() {
   const resp = await fetch("/api/eval/token", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      diet: "veg",
-      allergens: ["peanut"],
-      city: "Bengaluru",
-      budget: 500,
-    }),
+    body: JSON.stringify({ name: "Guest" }),
   });
   return parseJsonOrError(resp);
 }

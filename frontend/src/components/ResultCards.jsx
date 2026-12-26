@@ -60,11 +60,63 @@ function buildMenuPrompt(rest, lastCraving) {
   return `${base}, matching ${craving}`;
 }
 
+function getCuisineVisual(cuisine) {
+  const c = String(cuisine || "").toLowerCase();
+  if (c.includes("south")) return { emoji: "🥘", cls: "band-south" };
+  if (c.includes("north")) return { emoji: "🍛", cls: "band-north" };
+  if (c.includes("biryani")) return { emoji: "🍚", cls: "band-biryani" };
+  if (c.includes("chinese")) return { emoji: "🍜", cls: "band-chinese" };
+  if (c.includes("street")) return { emoji: "🥟", cls: "band-street" };
+  if (c.includes("dessert") || c.includes("sweet")) return { emoji: "🍰", cls: "band-dessert" };
+  if (c.includes("seafood")) return { emoji: "🦐", cls: "band-seafood" };
+  if (c.includes("healthy")) return { emoji: "🥗", cls: "band-healthy" };
+  return { emoji: "🍽️", cls: "band-default" };
+}
+
+function getDishVisual(name) {
+  const n = String(name || "").toLowerCase();
+  if (n.includes("dosa") || n.includes("idli") || n.includes("vada") || n.includes("uttapam")) return { emoji: "🥘", cls: "band-south" };
+  if (n.includes("biryani") || n.includes("pulao") || n.includes("rice")) return { emoji: "🍚", cls: "band-biryani" };
+  if (n.includes("noodle") || n.includes("manchurian") || n.includes("momos") || n.includes("chilli")) return { emoji: "🍜", cls: "band-chinese" };
+  if (n.includes("pav") || n.includes("chaat") || n.includes("bhature") || n.includes("samosa") || n.includes("paratha")) return { emoji: "🥟", cls: "band-street" };
+  if (n.includes("jamun") || n.includes("rasmalai") || n.includes("cake") || n.includes("custard") || n.includes("ice")) return { emoji: "🍰", cls: "band-dessert" };
+  if (n.includes("salad") || n.includes("soup") || n.includes("bowl")) return { emoji: "🥗", cls: "band-healthy" };
+  if (n.includes("prawn") || n.includes("fish")) return { emoji: "🦐", cls: "band-seafood" };
+  if (n.includes("paneer") || n.includes("dal") || n.includes("chicken") || n.includes("curry") || n.includes("thali")) return { emoji: "🍛", cls: "band-north" };
+  return { emoji: "🍽️", cls: "band-default" };
+}
+
+function buildWhyTags(dish, user) {
+  const tags = [];
+  const vegType = String(dish.veg_type || (dish.is_veg ? "veg" : "")).toLowerCase();
+  if (vegType === "veg") tags.push("Veg");
+  if (Number(dish.rating) >= 4.5) tags.push("Highly rated");
+  if (user?.budget && typeof dish.price === "number" && dish.price <= user.budget) {
+    tags.push("Within budget");
+  }
+  if (Array.isArray(dish.allergens) && Array.isArray(user?.allergens)) {
+    const dishSet = new Set(dish.allergens.map((a) => String(a).trim().toLowerCase()));
+    for (const alg of user.allergens) {
+      const clean = String(alg || "").trim().toLowerCase();
+      if (clean && !dishSet.has(clean)) {
+        tags.push(`No ${clean}`);
+        if (tags.length >= 4) break;
+      }
+    }
+  }
+  return tags.slice(0, 4);
+}
+
 function RestaurantCard({ rest, disabled, onOpenMenu, onStartGroup }) {
   const locLine = formatLocationLine(rest.city, rest.distance_km, rest.eta_minutes);
+  const visual = getCuisineVisual(rest.cuisine);
 
   return (
     <article className="food-card restaurant-card">
+      <div className={`card-visual-band ${visual.cls}`} aria-hidden="true">
+        <span className="card-visual-emoji">{visual.emoji}</span>
+        <span className="card-visual-rating">⭐ {Number(rest.rating || 0).toFixed(1)}</span>
+      </div>
       <div className="food-card-top">
         <div>
           <h4 className="food-card-title">{rest.name}</h4>
@@ -118,11 +170,13 @@ function splitDishVariant(name) {
   return { baseName: match[1].trim(), variant: match[2].trim() };
 }
 
-function DishCard({ dish, onAddDish, showRestaurant = false }) {
+function DishCard({ dish, user, onAddDish, showRestaurant = false }) {
   const [adding, setAdding] = useState(false);
   const [addedFlash, setAddedFlash] = useState(false);
   const [cardError, setCardError] = useState("");
   const { baseName, variant } = splitDishVariant(dish.name);
+  const visual = getDishVisual(baseName);
+  const whyTags = buildWhyTags(dish, user);
   const dishLoc = showRestaurant
     ? formatLocationLine(dish.restaurant_city, dish.distance_km, dish.eta_minutes)
     : "";
@@ -143,6 +197,10 @@ function DishCard({ dish, onAddDish, showRestaurant = false }) {
 
   return (
     <article className={`food-card dish-card ${dish.over_budget ? "over-budget-card" : ""}`}>
+      <div className={`card-visual-band ${visual.cls}`} aria-hidden="true">
+        <span className="card-visual-emoji">{visual.emoji}</span>
+        <span className="card-visual-rating">⭐ {Number(dish.rating || 0).toFixed(1)}</span>
+      </div>
       {showRestaurant && dish.restaurant_name && (
         <div className="dish-rest-badge">
           <span className="dish-rest-name">🍽️ {dish.restaurant_name}</span>
@@ -167,6 +225,16 @@ function DishCard({ dish, onAddDish, showRestaurant = false }) {
           <span className="allergen-pill">Over budget</span>
         )}
       </div>
+
+      {whyTags.length > 0 && (
+        <div className="why-tags-row" aria-label="Why this dish">
+          {whyTags.map((tag) => (
+            <span key={tag} className="why-tag">
+              ✓ {tag}
+            </span>
+          ))}
+        </div>
+      )}
 
       {dish.allergens?.length > 0 && (
         <div className="allergen-row">
@@ -197,7 +265,11 @@ function DishCard({ dish, onAddDish, showRestaurant = false }) {
 }
 
 function BillConfirmCard({ data, decision, streaming, onConfirm, onCancel }) {
-  const locked = Boolean(decision) || streaming;
+  const nameMissing =
+    Boolean(data.name_missing) ||
+    !data.delivery_name ||
+    !String(data.delivery_name).trim();
+  const locked = Boolean(decision) || streaming || nameMissing;
   const items = data?.items || [];
   const billLoc = formatLocationLine(
     data.restaurant_city,
@@ -209,7 +281,9 @@ function BillConfirmCard({ data, decision, streaming, onConfirm, onCancel }) {
     <article className="bill-card">
       <div className="bill-header">
         <div>
-          <div className="bill-eyebrow">🧾 Order Preview</div>
+          <div className="bill-eyebrow">
+            {nameMissing ? "⚠️ Details Needed" : "🧾 Order Preview"}
+          </div>
           <h4 className="bill-rest">{data.restaurant_name || data.restaurant_id}</h4>
           {billLoc && <div className="food-card-location">{billLoc}</div>}
         </div>
@@ -233,17 +307,43 @@ function BillConfirmCard({ data, decision, streaming, onConfirm, onCancel }) {
       </div>
 
       <div className="bill-address">
+        <span>👤 </span>
+        {nameMissing ? (
+          <span className="bill-warn">Delivery name is missing — please share your full name with Genie</span>
+        ) : (
+          <span>
+            <strong>Name:</strong> {data.delivery_name}
+          </span>
+        )}
+      </div>
+
+      <div className="bill-address">
         <span>📍 </span>
         {data.address_missing ? (
           <span className="bill-warn">Delivery address is missing — please share it with Genie</span>
         ) : (
-          <span>{data.delivery_address}</span>
+          <span>
+            <strong>Address:</strong> {data.delivery_address}
+          </span>
         )}
       </div>
 
-      {data.mobile_missing && (
+      <div className="bill-address">
+        <span>📱 </span>
+        {data.mobile_missing || !data.delivery_mobile ? (
+          <span className="bill-warn">Mobile number is missing</span>
+        ) : (
+          <span>
+            <strong>Mobile:</strong> {data.delivery_mobile}
+          </span>
+        )}
+      </div>
+
+      {nameMissing && (
         <div className="bill-address">
-          <span className="bill-warn">📱 Mobile number is missing</span>
+          <span className="bill-warn">
+            Please share your full delivery name before confirming this order.
+          </span>
         </div>
       )}
 
@@ -259,7 +359,7 @@ function BillConfirmCard({ data, decision, streaming, onConfirm, onCancel }) {
         <button
           type="button"
           className="bill-btn cancel"
-          disabled={locked}
+          disabled={Boolean(decision) || streaming}
           onClick={onCancel}
         >
           ❌ Hold on
@@ -283,6 +383,7 @@ export default function ResultCards({
   restaurantMap,
   lastCraving,
   streaming,
+  user,
   onSendMessage,
   onAddDish,
   onPreviewDecision,
@@ -320,6 +421,7 @@ export default function ResultCards({
                   <DishCard
                     key={`${dish.restaurant_id || "r"}-${dish.id}`}
                     dish={dish}
+                    user={user}
                     showRestaurant
                     onAddDish={onAddDish}
                   />
@@ -348,7 +450,7 @@ export default function ResultCards({
               )}
               <div className="cards-grid">
                 {safeDishes.map((dish) => (
-                  <DishCard key={dish.id} dish={dish} onAddDish={onAddDish} />
+                  <DishCard key={dish.id} dish={dish} user={user} onAddDish={onAddDish} />
                 ))}
               </div>
               <div className="card-btn-row">

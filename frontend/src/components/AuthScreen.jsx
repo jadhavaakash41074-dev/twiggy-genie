@@ -12,6 +12,13 @@ const ALLERGEN_OPTIONS = [
   "tree_nut",
 ];
 
+const HERO_CATEGORIES = [
+  { label: "🥘 South Indian", craving: "Show me South Indian food" },
+  { label: "🍲 North Indian", craving: "Show me North Indian food" },
+  { label: "🥟 Street Food", craving: "Show me Street Food" },
+  { label: "🍨 Desserts", craving: "Show me Desserts" },
+];
+
 export default function AuthScreen({ onAuthenticated }) {
   const [mode, setMode] = useState("login");
   const [loadingDemo, setLoadingDemo] = useState(false);
@@ -31,12 +38,15 @@ export default function AuthScreen({ onAuthenticated }) {
     );
   }
 
-  async function handleDemo() {
+  async function handleDemo(initialCraving = "") {
     setError("");
     setLoadingDemo(true);
     try {
       const res = await createDemoToken();
-      await onAuthenticated(res.token, { resetSession: true });
+      await onAuthenticated(res.token, {
+        resetSession: true,
+        initialMessage: typeof initialCraving === "string" ? initialCraving : "",
+      });
     } catch (err) {
       setError(err.message || "Could not start the demo. Please try again.");
     } finally {
@@ -88,24 +98,28 @@ export default function AuthScreen({ onAuthenticated }) {
           <button
             type="button"
             className="demo-cta"
-            onClick={handleDemo}
+            onClick={() => handleDemo("")}
             disabled={loadingDemo || submitting}
           >
             {loadingDemo ? "Starting demo..." : "Try the demo ✨"}
           </button>
 
           <div className="demo-meta">
-            <span className="demo-chip">📍 Bengaluru</span>
-            <span className="demo-chip">🥬 Veg</span>
-            <span className="demo-chip">⚠️ No Peanut</span>
-            <span className="demo-chip">💰 ₹500 Budget</span>
+            <span className="demo-chip">✨ No setup required — Genie asks your city &amp; preferences</span>
           </div>
 
           <div className="hero-food-strip">
-            <span className="food-pill">🥘 South Indian</span>
-            <span className="food-pill">🍲 North Indian</span>
-            <span className="food-pill">🥟 Street Food</span>
-            <span className="food-pill">🍨 Desserts</span>
+            {HERO_CATEGORIES.map((cat) => (
+              <button
+                key={cat.label}
+                type="button"
+                className="food-pill food-pill-btn"
+                disabled={loadingDemo || submitting}
+                onClick={() => handleDemo(cat.craving)}
+              >
+                {cat.label}
+              </button>
+            ))}
           </div>
         </section>
 
@@ -153,6 +167,7 @@ export default function AuthScreen({ onAuthenticated }) {
               <input
                 id="auth-email"
                 type="email"
+                autoComplete="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@example.com"
@@ -165,9 +180,10 @@ export default function AuthScreen({ onAuthenticated }) {
               <input
                 id="auth-password"
                 type="password"
+                autoComplete={mode === "login" ? "current-password" : "new-password"}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="••••••••"
+                placeholder="Enter your password"
                 required
               />
             </div>

@@ -1,5 +1,6 @@
 import logging
 import time
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -35,6 +36,7 @@ _CANONICAL_CITY_NAMES = {
 _OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 _REQUEST_TIMEOUT_SECONDS = 3.0
 _CACHE_TTL_SECONDS = 1800.0  # 30 minutes per city
+MAX_CACHE_ENTRIES = 500
 
 _RAIN_CODES = frozenset({51, 53, 55, 61, 63, 65, 80, 81, 82})
 _THUNDERSTORM_CODES = frozenset({95, 96, 99})
@@ -42,7 +44,7 @@ _FOG_CODES = frozenset({45, 48})
 _CLEAR_CODES = frozenset({0, 1})
 _CLOUDY_CODES = frozenset({2, 3})
 
-_weather_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_weather_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 
 
 def clear_weather_cache() -> None:
@@ -77,6 +79,7 @@ async def get_weather(city: str | None) -> dict[str, Any] | None:
     now_mono = time.monotonic()
     cached = _weather_cache.get(key)
     if cached is not None and (now_mono - cached[0]) < _CACHE_TTL_SECONDS:
+        _weather_cache.move_to_end(key)
         return dict(cached[1])
 
     lat, lng = coords
@@ -104,6 +107,9 @@ async def get_weather(city: str | None) -> dict[str, Any] | None:
             "is_raining": is_raining,
         }
         _weather_cache[key] = (now_mono, result)
+        _weather_cache.move_to_end(key)
+        while len(_weather_cache) > MAX_CACHE_ENTRIES:
+            _weather_cache.popitem(last=False)
         return dict(result)
     except Exception as exc:
         logger.warning("Weather lookup failed for %s: %s", key, type(exc).__name__)

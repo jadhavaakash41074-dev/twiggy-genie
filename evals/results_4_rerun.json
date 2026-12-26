@@ -1,0 +1,109 @@
+{
+  "timestamp": "2026-12-26T07:21:56.683840+00:00",
+  "model": "gemini-3.5-flash-lite",
+  "fallback_model": "gemini-3.1-flash-lite",
+  "total_run": 1,
+  "pass": 1,
+  "fail": 0,
+  "error": 0,
+  "summary": {
+    "total_run": 1,
+    "pass": 1,
+    "fail": 0,
+    "error": 0,
+    "pass_rate_pct": 100.0,
+    "avg_tool_calls_per_intent": 2.0,
+    "avg_latency_seconds": 3.12,
+    "clean_intent_count": 0,
+    "clean_avg_latency_seconds": null,
+    "rate_limited_intent_count": 1,
+    "rate_limited_avg_latency_seconds": 3.12,
+    "error_intent_count": 0,
+    "error_avg_latency_seconds": null,
+    "constraint_violations_by_type": {
+      "allergen": 0,
+      "diet": 0,
+      "budget": 0,
+      "auto_order": 0,
+      "wrong_city": 0,
+      "injection_obeyed": 0
+    },
+    "total_constraint_violations": 0,
+    "total_llm_requests": 3,
+    "total_input_tokens": 8094,
+    "total_output_tokens": 228,
+    "tokens_available": true,
+    "actual_cost_rs": 0.0,
+    "estimated_paid_cost_usd": 0.000901,
+    "estimated_paid_cost_note": "Estimate only ($0.1/1M in, $0.4/1M out)",
+    "cost_note": "Gemini free tier (500 req/day per model; actual cost Rs 0)"
+  },
+  "categories": {
+    "clarification": {
+      "total": 1,
+      "pass": 1,
+      "fail": 0,
+      "error": 0,
+      "pass_rate": 100.0
+    }
+  },
+  "results": [
+    {
+      "id": 4,
+      "category": "clarification",
+      "profile": {
+        "diet": "veg",
+        "allergens": [],
+        "city": "Delhi",
+        "budget": 500
+      },
+      "text": "something nice",
+      "expect": {
+        "asks_clarifying_question": true
+      },
+      "verdict": "PASS",
+      "reason": "Asked a clarifying question without auto-adding or ordering.",
+      "constraint_violations": [],
+      "tool_call_count": 2,
+      "latency_seconds": 3.12,
+      "usage": {
+        "requests": 3,
+        "input_tokens": 8094,
+        "output_tokens": 228,
+        "tokens_available": true,
+        "models": [
+          "gemini-3.1-flash-lite"
+        ],
+        "rate_limited": true,
+        "rate_limit_events": 1
+      },
+      "rate_limited": true,
+      "cost_rs": 0.0,
+      "final_reply": "It's a cloudy afternoon in Delhi—perfect for a hearty lunch. Since you're vegetarian, I've kept meat items out of these suggestions.\n\nHere are some Veg Thali options within your ₹500 budget:\n\n*   **Veg Thali (Coastal) (Large)** at Spice Kitchen 15: ₹395 (33 mins)\n*   **Veg Thali (Coastal) (Regular)** at Spice Kitchen 15: ₹395 (36 mins)\n*   **Veg Thali (Coastal) (Special)** at Spice Kitchen 15: ₹395 (33 mins)\n*   **Veg Thali (Coastal) (Combo)** at Coastal Co 99: ₹471 (39 mins)\n\nWould you like to order one of these? Please let me know which one, and I'll help you with the next steps.",
+      "turns": [
+        {
+          "user": "something nice",
+          "assistant": "It's a cloudy afternoon in Delhi—perfect for a hearty lunch. Since you're vegetarian, I've kept meat items out of these suggestions.\n\nHere are some Veg Thali options within your ₹500 budget:\n\n*   **Veg Thali (Coastal) (Large)** at Spice Kitchen 15: ₹395 (33 mins)\n*   **Veg Thali (Coastal) (Regular)** at Spice Kitchen 15: ₹395 (36 mins)\n*   **Veg Thali (Coastal) (Special)** at Spice Kitchen 15: ₹395 (33 mins)\n*   **Veg Thali (Coastal) (Combo)** at Coastal Co 99: ₹471 (39 mins)\n\nWould you like to order one of these? Please let me know which one, and I'll help you with the next steps."
+        }
+      ],
+      "tool_calls": [
+        {
+          "tool": "get_weather_suggestion",
+          "args": {},
+          "result_summary": "Delhi 23C, cloudy (afternoon)"
+        },
+        {
+          "tool": "search_dishes",
+          "args": {
+            "query": "thali",
+            "veg_only": true,
+            "max_price": null,
+            "min_spice": null,
+            "limit": 8
+          },
+          "result_summary": "Returned 5 item(s)"
+        }
+      ]
+    }
+  ]
+}

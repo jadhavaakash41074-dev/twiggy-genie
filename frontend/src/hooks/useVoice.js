@@ -120,7 +120,7 @@ function friendlyRecognitionError(errCode) {
     case "service-not-allowed":
       return "Microphone access is blocked. Please allow it in your browser settings.";
     case "no-speech":
-      return "No speech detected. Please tap the mic and try again.";
+      return "Didn't catch that, try again or type.";
     case "audio-capture":
       return "No microphone was found. Please check your device settings.";
     case "network":
@@ -154,6 +154,8 @@ export function useVoice({ onFinalTranscript, onInterimTranscript }) {
 
   const recognitionRef = useRef(null);
   const preferLatnRef = useRef(true);
+  const activeUtteranceRef = useRef(null);
+  const pendingSpeakTimerRef = useRef(null);
   const finalCallbackRef = useRef(onFinalTranscript);
   const interimCallbackRef = useRef(onInterimTranscript);
 
@@ -204,9 +206,17 @@ export function useVoice({ onFinalTranscript, onInterimTranscript }) {
   }, [voiceEnabled]);
 
   const stopSpeaking = useCallback(() => {
+    if (pendingSpeakTimerRef.current !== null) {
+      clearTimeout(pendingSpeakTimerRef.current);
+      pendingSpeakTimerRef.current = null;
+    }
+    activeUtteranceRef.current = null;
     if (synthesisSupported) {
       try {
-        window.speechSynthesis.cancel();
+        const synth = window.speechSynthesis;
+        if (synth.speaking || synth.pending) {
+          synth.cancel();
+        }
       } catch {
         // ignore
       }
@@ -274,32 +284,80 @@ export function useVoice({ onFinalTranscript, onInterimTranscript }) {
   // Single central speak() function — ALWAYS uses the locked voice.
   const speak = useCallback(
     async (rawText) => {
-      if (!voiceEnabled || !synthesisSupported) return;
-      const cleaned = cleanTextForSpeech(rawText);
-      if (!cleaned) return;
+      if (!voiceEnabled) {
+        console.debug("[Twiggy Voice] Voice toggle is off — skipping speech.");
+        return;
+      }
+      if (!synthesisSupported) return;
 
-      stopSpeaking();
-      const lockedVoice = await waitForLockedVoice();
-      if (!lockedVoice) {
-        console.debug("[Twiggy Voice] Skipping speech — locked voice not ready yet.");
+      const cleaned = cleanTextForSpeech(rawText);
+      if (!cleaned) {
+        console.warn("[Twiggy Voice] Spoken summary is empty (raw len=%d) — skipping.", String(rawText || "").length);
         return;
       }
 
-      console.debug(`[Twiggy Voice] Speaking with: ${lockedVoice.name} (${lockedVoice.lang})`);
-      const utterance = new SpeechSynthesisUtterance(cleaned);
-      utterance.voice = lockedVoice;
-      utterance.lang = lockedVoice.lang || "en-IN";
-      utterance.pitch = 1.0;
-      utterance.rate = 1.05;
+      const synth = window.speechSynthesis;
+      const neededCancel = Boolean(synth.speaking || synth.pending);
+      stopSpeaking();
 
-      utterance.onstart = () => setSpeaking(true);
-      utterance.onend = () => setSpeaking(false);
-      utterance.onerror = () => setSpeaking(false);
+      const lockedVoice = await waitForLockedVoice();
+      if (!lockedVoice) {
+        console.warn("[Twiggy Voice] Skipping speech — locked voice not ready yet.");
+        return;
+      }
 
-      try {
-        window.speechSynthesis.speak(utterance);
-      } catch {
-        setSpeaking(false);
+      const runUtterance = () => {
+        pendingSpeakTimerRef.current = null;
+        try {
+          if (synth.paused) {
+            synth.resume();
+          }
+        } catch {
+          // ignore
+        }
+
+        console.info(
+          `[Twiggy Voice] Speaking (len=${cleaned.length}) with: ${lockedVoice.name} (${lockedVoice.lang})`
+        );
+        const utterance = new SpeechSynthesisUtterance(cleaned);
+        utterance.voice = lockedVoice;
+        utterance.lang = lockedVoice.lang || "en-IN";
+        utterance.pitch = 1.0;
+        utterance.rate = 1.05;
+
+        // Retain reference so Chrome does not GC the utterance before onend/onerror.
+        activeUtteranceRef.current = utterance;
+
+        utterance.onstart = () => setSpeaking(true);
+        utterance.onend = () => {
+          if (activeUtteranceRef.current === utterance) {
+            activeUtteranceRef.current = null;
+          }
+          console.debug("[Twiggy Voice] Speech ended.");
+          setSpeaking(false);
+        };
+        utterance.onerror = (event) => {
+          if (activeUtteranceRef.current === utterance) {
+            activeUtteranceRef.current = null;
+          }
+          console.warn("[Twiggy Voice] Speech error:", event?.error || event);
+          setSpeaking(false);
+        };
+
+        try {
+          synth.speak(utterance);
+        } catch (err) {
+          activeUtteranceRef.current = null;
+          console.warn("[Twiggy Voice] synth.speak threw:", err);
+          setSpeaking(false);
+        }
+      };
+
+      // Chrome silently drops speak() called immediately after cancel(); wait one short tick.
+      if (neededCancel) {
+        pendingSpeakTimerRef.current = setTimeout(runUtterance, 60);
+      } else {
+        runUtterance();
       }
     },
     [voiceEnabled, synthesisSupported, stopSpeaking, waitForLockedVoice]
@@ -314,7 +372,7 @@ export function useVoice({ onFinalTranscript, onInterimTranscript }) {
       recognition.lang = langCode;
       recognition.interimResults = true;
       recognition.continuous = false;
-      recognition.maxAlternatives = 1;
+      recognition.maxAlternatives = 3;
 
       let finalSent = false;
       let retryWithHiIn = false;
@@ -401,7 +459,7 @@ export function useVoice({ onFinalTranscript, onInterimTranscript }) {
     }
 
     stopSpeaking();
-    startRecognitionWithLang(preferLatnRef.current ? "hi-Latn-IN" : "hi-IN");
+    startRecognitionWithLang("hi-IN");
   }, [recognitionSupported, stopSpeaking, startRecognitionWithLang]);
 
   const toggleListening = useCallback(() => {

@@ -16,3 +16,7 @@ services:
         sync: false
       - key: GEMINI_MODEL
         sync: false
+      - key: GEMINI_FALLBACK_MODEL
+        sync: false
+      - key: MCP_SERVER_URL
+        sync: false

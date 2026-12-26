@@ -1,8 +1,6 @@
-from collections import defaultdict
-
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -71,18 +69,23 @@ async def list_restaurants(
         return []
 
     restaurant_ids = [r.id for r in restaurants]
-    dish_stmt = select(Dish).where(Dish.restaurant_id.in_(restaurant_ids))
-    dishes = (await db.execute(dish_stmt)).scalars().all()
-    dishes_by_restaurant: dict[str, list[Dish]] = defaultdict(list)
-    for dish in dishes:
-        dishes_by_restaurant[dish.restaurant_id].append(dish)
+    prep_stmt = (
+        select(Dish.restaurant_id, func.min(Dish.prep_minutes))
+        .where(Dish.restaurant_id.in_(restaurant_ids))
+        .group_by(Dish.restaurant_id)
+    )
+    prep_rows = (await db.execute(prep_stmt)).all()
+    min_prep_by_rest = {
+        rid: int(min_prep) for rid, min_prep in prep_rows if min_prep is not None
+    }
 
     results: list[RestaurantOut] = []
     for restaurant in restaurants:
         eta = compute_eta(
             restaurant,
             user_city,
-            dishes_by_restaurant[restaurant.id],
+            [],
+            min_prep_minutes=min_prep_by_rest.get(restaurant.id),
         )
         results.append(
             RestaurantOut(

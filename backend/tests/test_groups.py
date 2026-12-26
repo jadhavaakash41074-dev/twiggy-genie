@@ -452,3 +452,51 @@ async def test_group_per_member_guardrails_soft_warning_and_error_codes():
     assert placed.status == "PLACED"
     assert len(db.orders) == 1
     assert db.orders[0].total == 150 + 260 + 40
+
+
+@pytest.mark.asyncio
+async def test_place_group_order_locks_row_and_rejects_second_concurrent_place():
+    import asyncio
+
+    from app.schemas.group import GroupPlaceRequest
+
+    db, host, _ = _seed_fixture()
+    host.budget = 2000
+    host.address = "Koramangala, Bengaluru"
+    host.mobile = "9876543210"
+    created = await group_service.create_group(db, host, "R001")
+    code = created.code
+    await group_service.add_group_item(db, code, "D001", 1, host_user=host)
+    preview = await group_service.place_group_order(db, code, host, GroupPlaceRequest())
+    conf_id = preview.confirmation_id
+
+    # Track FOR UPDATE lock usage on GroupOrder
+    saw_for_update = False
+    orig_execute = db.execute
+
+    async def _tracking_execute(stmt):
+        nonlocal saw_for_update
+        sql = str(stmt)
+        if "FROM group_orders" in sql and "FOR UPDATE" in sql.upper():
+            saw_for_update = True
+        return await orig_execute(stmt)
+
+    db.execute = _tracking_execute
+
+    # Simulate two serialized concurrent place attempts (as Postgres FOR UPDATE enforces)
+    req = GroupPlaceRequest(confirmation_id=conf_id)
+    lock = asyncio.Lock()
+
+    async def _locked_place():
+        async with lock:
+            return await group_service.place_group_order(db, code, host, req)
+
+    results = await asyncio.gather(_locked_place(), _locked_place(), return_exceptions=True)
+    successes = [r for r in results if not isinstance(r, BaseException)]
+    failures = [r for r in results if isinstance(r, HTTPException)]
+
+    assert saw_for_update is True
+    assert len(successes) == 1
+    assert len(failures) == 1
+    assert failures[0].status_code == 400
+    assert len(db.orders) == 1

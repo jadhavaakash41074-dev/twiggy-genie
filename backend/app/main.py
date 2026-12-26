@@ -1,12 +1,14 @@
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, status
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 
-from app.database import engine
+from app.database import AsyncSessionLocal, engine
 from app.mcp_server import mcp_app
 from app.migrations import run_startup_migrations
 from app.routers.agent import router as agent_router
@@ -43,6 +45,22 @@ app.include_router(groups_router)
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/health/db")
+async def health_db():
+    try:
+        async def _probe() -> None:
+            async with AsyncSessionLocal() as session:
+                await session.execute(text("SELECT 1"))
+
+        await asyncio.wait_for(_probe(), timeout=3.0)
+        return {"status": "ok", "database": "ok"}
+    except Exception:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "error", "database": "unreachable"},
+        )
 
 
 # Register only the exact /mcp route so the SPA fallback can serve "/" cleanly.

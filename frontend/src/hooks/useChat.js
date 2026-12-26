@@ -47,6 +47,7 @@ export function useChat({ token, onTurnComplete, onCartUpdate, onAuthError }) {
   const [error, setError] = useState("");
   const lastPromptRef = useRef("");
   const abortRef = useRef(null);
+  const streamingRef = useRef(false);
 
   useEffect(() => {
     if (sessionId) {
@@ -81,6 +82,7 @@ export function useChat({ token, onTurnComplete, onCartUpdate, onAuthError }) {
     setMessages([]);
     setLatestOrder(null);
     setError("");
+    streamingRef.current = false;
     setStreaming(false);
     localStorage.removeItem(SESSION_KEY);
     localStorage.removeItem(MESSAGES_KEY);
@@ -89,10 +91,11 @@ export function useChat({ token, onTurnComplete, onCartUpdate, onAuthError }) {
 
   const sendMessage = useCallback(
     async (text) => {
-      if (!token || !text.trim()) return;
+      if (!token || !text.trim() || streamingRef.current) return;
       const trimmed = text.trim();
       lastPromptRef.current = trimmed;
       setError("");
+      streamingRef.current = true;
       setStreaming(true);
 
       const userMsg = {
@@ -113,6 +116,7 @@ export function useChat({ token, onTurnComplete, onCartUpdate, onAuthError }) {
 
       const controller = new AbortController();
       abortRef.current = controller;
+      let sawTerminalEvent = false;
 
       try {
         await streamAgentChat({
@@ -184,6 +188,7 @@ export function useChat({ token, onTurnComplete, onCartUpdate, onAuthError }) {
                 )
               );
             } else if (event.type === "done") {
+              sawTerminalEvent = true;
               if (event.session_id) {
                 setSessionId(event.session_id);
               }
@@ -204,6 +209,7 @@ export function useChat({ token, onTurnComplete, onCartUpdate, onAuthError }) {
                 )
               );
             } else if (event.type === "error") {
+              sawTerminalEvent = true;
               setError(event.message || "Something went wrong. Please try again.");
               setMessages((prev) =>
                 prev.map((m) =>
@@ -213,13 +219,20 @@ export function useChat({ token, onTurnComplete, onCartUpdate, onAuthError }) {
             }
           },
         });
+        if (!sawTerminalEvent) {
+          // Stream closed unexpectedly (EOF before done/error): keep partial text & reconcile in finally.
+          setError("Connection interrupted. Checking your latest cart and order...");
+        }
       } catch (err) {
         if (err.name === "AbortError") return;
         if (err.status === 401 && onAuthError) {
           onAuthError();
           return;
         }
-        setError(err.message || "Connection error. Please retry.");
+        setError(
+          err.message ||
+            "Connection dropped. Refreshing your cart and latest order..."
+        );
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantId ? { ...m, streaming: false } : m
@@ -227,6 +240,7 @@ export function useChat({ token, onTurnComplete, onCartUpdate, onAuthError }) {
         );
       } finally {
         abortRef.current = null;
+        streamingRef.current = false;
         setStreaming(false);
         setMessages((prev) =>
           prev.map((m) =>

@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, Boolean, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -6,6 +6,9 @@ from app.database import Base
 
 class Restaurant(Base):
     __tablename__ = "restaurants"
+    __table_args__ = (
+        Index("ix_restaurants_city_open_rating", "city", "is_open", "rating"),
+    )
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
     name: Mapped[str] = mapped_column(String, nullable=False)
@@ -27,6 +30,9 @@ class Restaurant(Base):
 
 class Dish(Base):
     __tablename__ = "dishes"
+    __table_args__ = (
+        Index("ix_dishes_rest_veg_price", "restaurant_id", "veg_type", "price"),
+    )
 
     id: Mapped[str] = mapped_column(String, primary_key=True)
     restaurant_id: Mapped[str] = mapped_column(

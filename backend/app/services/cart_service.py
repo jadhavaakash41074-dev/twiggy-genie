@@ -1,5 +1,6 @@
 from fastapi import HTTPException, status
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.cart import CartItem
@@ -74,9 +75,27 @@ async def add_to_cart(
         )
         session.add(cart_item)
 
-    await session.commit()
-    await session.refresh(cart_item)
-    return cart_item
+    try:
+        await session.commit()
+        await session.refresh(cart_item)
+        return cart_item
+    except IntegrityError:
+        await session.rollback()
+        retry_items = await get_cart_items(session, user.id)
+        if retry_items and any(
+            item.restaurant_id != dish.restaurant_id for item in retry_items
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cart contains items from another restaurant. Clear cart first.",
+            )
+        existing = next((item for item in retry_items if item.dish_id == dish.id), None)
+        if existing is None:
+            raise
+        existing.quantity += quantity
+        await session.commit()
+        await session.refresh(existing)
+        return existing
 
 
 async def set_cart_quantity(
@@ -149,7 +168,23 @@ async def set_cart_quantity(
             )
         )
 
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        retry_items = await get_cart_items(session, user.id)
+        if retry_items and any(
+            item.restaurant_id != dish.restaurant_id for item in retry_items
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cart contains items from another restaurant. Clear cart first.",
+            )
+        existing = next((item for item in retry_items if item.dish_id == dish_id), None)
+        if existing is None:
+            raise
+        existing.quantity = quantity
+        await session.commit()
     return await view_cart(session, user.id)
 
 

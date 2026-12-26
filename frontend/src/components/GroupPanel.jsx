@@ -9,9 +9,11 @@ import {
 } from "../api/client.js";
 import OrderTrackingCard from "./OrderTrackingCard.jsx";
 
+import { validateIndianMobile } from "../utils/mobile.js";
 const TERMINAL_ORDER_STATUSES = new Set(["DELIVERED", "CANCELLED"]);
 const CITIES = ["Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune"];
 const POLL_MS = 5000;
+const HIDDEN_POLL_MS = 30000;
 
 function DietLabel({ vegType }) {
   const type = String(vegType || "veg").toLowerCase();
@@ -93,10 +95,35 @@ export default function GroupPanel({
       (group.order && !TERMINAL_ORDER_STATUSES.has(group.order.status));
     if (!shouldPoll) return undefined;
 
-    const timer = setInterval(() => {
-      loadGroup();
-    }, POLL_MS);
-    return () => clearInterval(timer);
+    let cancelled = false;
+    let timer = null;
+
+    const schedule = () => {
+      if (cancelled) return;
+      const delay = document.hidden ? HIDDEN_POLL_MS : POLL_MS;
+      timer = setTimeout(async () => {
+        if (cancelled) return;
+        await loadGroup();
+        schedule();
+      }, delay);
+    };
+
+    const handleVisibility = () => {
+      if (timer) clearTimeout(timer);
+      if (!document.hidden && !cancelled) {
+        loadGroup().finally(schedule);
+      } else {
+        schedule();
+      }
+    };
+
+    schedule();
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, [group, loadGroup]);
 
   const hostCity = isHost ? user?.city || "" : "";
@@ -115,12 +142,17 @@ export default function GroupPanel({
       setDeliveryError("Please enter both your delivery address and mobile number.");
       return;
     }
+    const mobCheck = validateIndianMobile(mobileInput);
+    if (!mobCheck.valid) {
+      setDeliveryError(mobCheck.error);
+      return;
+    }
     setSavingDelivery(true);
     try {
       const updated = await updateMeApi(token, {
         address: addrInput.trim(),
         city: cityInput,
-        mobile: mobileInput.trim(),
+        mobile: mobCheck.value,
       });
       if (onUserUpdated) onUserUpdated(updated);
       setEditingDelivery(false);

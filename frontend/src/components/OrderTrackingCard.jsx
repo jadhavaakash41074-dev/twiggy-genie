@@ -62,7 +62,18 @@ export default function OrderTrackingCard({ order, orderCount, onCancelOrder }) 
   }
 
   return (
-    <div className={`tracking-card ${isCancelled ? "cancelled" : ""}`}>
+    <div
+      className={`tracking-card ${isCancelled ? "cancelled" : ""} ${
+        isDelivered ? "delivered-celebrate" : order.status === "PLACED" ? "placed-celebrate" : ""
+      }`}
+    >
+      {!isCancelled && (order.status === "PLACED" || isDelivered) && (
+        <div className="confetti-strip" aria-hidden="true">
+          <span>🎊</span>
+          <span className="bounce-scooter">🛵</span>
+          <span>🎉</span>
+        </div>
+      )}
       <div className="tracking-header">
         <div>
           <div className="tracking-eyebrow">
@@ -72,7 +83,7 @@ export default function OrderTrackingCard({ order, orderCount, onCancelOrder }) 
                 ? "🎉 Order Delivered"
                 : "🛵 Live Order Tracking"}
           </div>
-          <h4>Order {code}</h4>
+          <h4 className="tracking-code-big">Order {code}</h4>
           <div className="tracking-rest">
             {order.restaurant_name}
             {order.restaurant_city ? ` • ${order.restaurant_city}` : ""}

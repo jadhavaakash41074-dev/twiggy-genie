@@ -19,6 +19,7 @@ import ProfileModal from "./components/ProfileModal.jsx";
 import { useChat } from "./hooks/useChat.js";
 import { useVoice } from "./hooks/useVoice.js";
 import { transliterateToRoman } from "./utils/transliterate.js";
+import { correctVoiceTranscript } from "./utils/voiceCorrect.js";
 
 const TOKEN_KEY = "twiggy_token";
 const ANNOUNCED_KEY = "twiggy_announced_stages";
@@ -74,6 +75,9 @@ export default function App() {
   const [cart, setCart] = useState({ items: [], total: 0, restaurant_id: null });
   const [orders, setOrders] = useState([]);
   const [checkingAuth, setCheckingAuth] = useState(Boolean(localStorage.getItem(TOKEN_KEY)));
+  const [bootError, setBootError] = useState("");
+  const [bootAttempt, setBootAttempt] = useState(0);
+  const pendingInitialMessageRef = useRef("");
   const [clearingCart, setClearingCart] = useState(false);
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -156,9 +160,9 @@ export default function App() {
   const voice = useVoice({
     onFinalTranscript: (heard) => {
       setInterimText("");
-      const roman = transliterateToRoman(heard || "").trim();
-      if (roman && sendMessageRef.current) {
-        sendMessageRef.current(roman);
+      const corrected = correctVoiceTranscript(heard || "").trim();
+      if (corrected && sendMessageRef.current) {
+        sendMessageRef.current(corrected);
       }
     },
     onInterimTranscript: (text) => setInterimText(transliterateToRoman(text || "")),
@@ -275,35 +279,81 @@ export default function App() {
 
   useEffect(() => {
     if (!token) {
+      setBootError("");
       setCheckingAuth(false);
-      return;
+      return undefined;
     }
+
     let cancelled = false;
-    setCheckingAuth(true);
-    Promise.all([fetchMe(token), fetchCart(token), fetchOrders(token)])
-      .then(([meData, cartData, ordersData]) => {
-        if (cancelled) return;
-        const list = Array.isArray(ordersData) ? ordersData : [];
+    let retryTimer = null;
+    const BACKOFF_MS = [2000, 5000, 10000];
+
+    const sleepWithCancel = (ms) =>
+      new Promise((resolve) => {
+        retryTimer = setTimeout(resolve, ms);
+      });
+
+    const loadSession = async () => {
+      setBootError("");
+      setCheckingAuth(true);
+
+      let meData = null;
+      for (let attempt = 0; attempt <= BACKOFF_MS.length; attempt += 1) {
+        try {
+          meData = await fetchMe(token);
+          break;
+        } catch (err) {
+          if (cancelled) return;
+          // Logout ONLY on HTTP 401 from fetchMe.
+          if (err?.status === 401) {
+            handleLogout();
+            setCheckingAuth(false);
+            return;
+          }
+          if (attempt < BACKOFF_MS.length) {
+            await sleepWithCancel(BACKOFF_MS[attempt]);
+            if (cancelled) return;
+            continue;
+          }
+          // Retries exhausted: keep token, show friendly retry UI (do NOT logout).
+          setBootError("Twiggy Genie is taking a little longer to wake up. Please try again.");
+          setCheckingAuth(false);
+          return;
+        }
+      }
+
+      if (cancelled || !meData) return;
+
+      // fetchMe succeeded — cart/orders failures must NOT log the user out.
+      const [cartRes, ordersRes] = await Promise.allSettled([
+        fetchCart(token),
+        fetchOrders(token),
+      ]);
+      if (cancelled) return;
+
+      if (cartRes.status === "fulfilled" && cartRes.value) {
+        setCart(cartRes.value);
+      }
+      if (ordersRes.status === "fulfilled") {
+        const list = Array.isArray(ordersRes.value) ? ordersRes.value : [];
         for (const ord of list) {
           recordOrderStage(ord, { announceIfNew: false });
         }
         seenOrdersRef.current = true;
-        setUser(meData);
-        setCart(cartData);
         setOrders(list);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          handleLogout();
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setCheckingAuth(false);
-      });
+      } else {
+        seenOrdersRef.current = true;
+      }
+      setUser(meData);
+      setCheckingAuth(false);
+    };
+
+    loadSession();
     return () => {
       cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
     };
-  }, [token, handleLogout, recordOrderStage]);
+  }, [token, bootAttempt, handleLogout, recordOrderStage]);
 
   const activeOrder = useMemo(() => {
     const live = orders.find((o) => !TERMINAL_STATUSES.has(o.status));
@@ -329,7 +379,7 @@ export default function App() {
     [orders]
   );
 
-  // Poll active order every 5s until terminal state (DELIVERED / CANCELLED).
+  // Poll active order every 5s when visible (30s when tab hidden) until terminal state.
   const activeOrderCode = activeOrder?.order_code || "";
   const activeOrderStatus = activeOrder?.status || "";
   useEffect(() => {
@@ -338,7 +388,10 @@ export default function App() {
     }
 
     let cancelled = false;
-    const timer = setInterval(async () => {
+    let timer = null;
+    const HIDDEN_POLL_INTERVAL_MS = 30000;
+
+    const pollOnce = async () => {
       try {
         const updated = await fetchOrderByRef(token, activeOrderCode);
         if (cancelled || !updated) return;
@@ -355,21 +408,65 @@ export default function App() {
           handleLogout();
         }
       }
-    }, POLL_INTERVAL_MS);
+    };
+
+    const schedule = () => {
+      if (cancelled) return;
+      const delay = document.hidden ? HIDDEN_POLL_INTERVAL_MS : POLL_INTERVAL_MS;
+      timer = setTimeout(async () => {
+        if (cancelled) return;
+        await pollOnce();
+        schedule();
+      }, delay);
+    };
+
+    const handleVisibility = () => {
+      if (timer) clearTimeout(timer);
+      if (!document.hidden && !cancelled) {
+        pollOnce().finally(schedule);
+      } else {
+        schedule();
+      }
+    };
+
+    schedule();
+    document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [token, activeOrderCode, activeOrderStatus, recordOrderStage, handleLogout]);
 
-  async function handleAuthenticated(newToken, { resetSession } = {}) {
+  async function handleAuthenticated(newToken, { resetSession, initialMessage = "" } = {}) {
     if (resetSession) {
+      voice.stopListening();
+      voice.stopSpeaking();
       resetChat();
+      localStorage.removeItem(ANNOUNCED_KEY);
+      announcedRef.current = {};
+      seenOrdersRef.current = false;
+      setUser(null);
+      setCart({ items: [], total: 0, restaurant_id: null });
+      setOrders([]);
+      setBootError("");
     }
+    pendingInitialMessageRef.current = initialMessage ? String(initialMessage).trim() : "";
     localStorage.setItem(TOKEN_KEY, newToken);
     setToken(newToken);
   }
+
+  // Send craving clicked on login page once the fresh demo session finishes booting.
+  useEffect(() => {
+    if (!token || !user || checkingAuth || !pendingInitialMessageRef.current) return;
+    if (messages.length > 0 || streaming) return;
+    const firstMsg = pendingInitialMessageRef.current;
+    pendingInitialMessageRef.current = "";
+    if (sendMessageRef.current) {
+      sendMessageRef.current(firstMsg);
+    }
+  }, [token, user, checkingAuth, messages.length, streaming]);
 
   async function handleAddDish(dishId) {
     if (!token) throw new Error("Please login again.");
@@ -456,6 +553,34 @@ export default function App() {
     );
   }
 
+  if (token && !user && bootError) {
+    return (
+      <div className="auth-shell">
+        <div className="auth-card" style={{ textAlign: "center" }}>
+          <div className="food-pill">🪔 Twiggy Genie</div>
+          <p style={{ margin: "1rem 0", color: "var(--text-muted, #5c4a3d)" }}>
+            {bootError}
+          </p>
+          <button
+            type="button"
+            className="submit-btn"
+            onClick={() => setBootAttempt((n) => n + 1)}
+          >
+            Try again
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ marginTop: "0.75rem" }}
+            onClick={handleLogout}
+          >
+            Sign in with a different account
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (!token || !user) {
     return (
       <>
@@ -506,7 +631,11 @@ export default function App() {
   }
 
   const cartItemCount = (cart.items || []).reduce((sum, i) => sum + (i.quantity || 0), 0);
-  const userInitial = (user.name || "U").trim().charAt(0).toUpperCase();
+  const displayName =
+    !user.name || /^eval(\s+runner)?\s+user$/i.test(String(user.name).trim())
+      ? "Guest"
+      : user.name;
+  const userInitial = displayName.trim().charAt(0).toUpperCase();
 
   return (
     <div className="app-shell">
@@ -524,9 +653,19 @@ export default function App() {
             title="Edit profile"
           >
             <span className="profile-avatar-initial">{userInitial}</span>
-            <span className="profile-name">{user.name || "Profile"}</span>
+            <span className="profile-name">{displayName}</span>
           </button>
-          {user.city && <span className="profile-chip">📍 {user.city}</span>}
+          {user.city ? (
+            <span className="profile-chip">📍 {user.city}</span>
+          ) : (
+            <button
+              type="button"
+              className="profile-chip clickable-chip"
+              onClick={() => setProfileOpen(true)}
+            >
+              📍 City not set
+            </button>
+          )}
           {user.diet && <span className="profile-chip diet">🥬 {user.diet}</span>}
           {user.allergens?.length > 0 && (
             <span className="profile-chip allergen">
@@ -616,6 +755,29 @@ export default function App() {
           onCloseMobile={() => setMobileCartOpen(false)}
         />
       </main>
+
+      {cart.items?.length > 0 && !mobileCartOpen && (
+        <button
+          type="button"
+          className="sticky-cart-bar"
+          onClick={() => setMobileCartOpen(true)}
+          aria-label="Open cart"
+        >
+          <span className="sticky-cart-info">
+            🛒 {cart.item_count || cart.items.reduce((s, i) => s + (i.quantity || 1), 0)} item(s) •{" "}
+            <strong>₹{cart.total}</strong>
+          </span>
+          {user.budget > 0 && (
+            <span className="sticky-cart-budget">
+              <span
+                className={`sticky-cart-budget-fill ${cart.total > user.budget ? "over" : "under"}`}
+                style={{ width: `${Math.min(100, Math.round((cart.total / user.budget) * 100))}%` }}
+              />
+            </span>
+          )}
+          <span className="sticky-cart-cta">View cart ▸</span>
+        </button>
+      )}
 
       {profileOpen && (
         <ProfileModal

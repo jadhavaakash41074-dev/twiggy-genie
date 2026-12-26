@@ -73,11 +73,17 @@ async def _allocate_unique_group_code(session: AsyncSession) -> str:
     )
 
 
-async def _get_group_by_code(session: AsyncSession, code: str) -> GroupOrder:
+async def _get_group_by_code(
+    session: AsyncSession,
+    code: str,
+    *,
+    for_update: bool = False,
+) -> GroupOrder:
     cleaned = code.strip().upper()
-    group = (
-        await session.execute(select(GroupOrder).where(func.upper(GroupOrder.code) == cleaned))
-    ).scalar_one_or_none()
+    stmt = select(GroupOrder).where(func.upper(GroupOrder.code) == cleaned)
+    if for_update:
+        stmt = stmt.with_for_update()
+    group = (await session.execute(stmt)).scalar_one_or_none()
     if group is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -490,7 +496,7 @@ async def place_group_order(
     host_user: User,
     payload: GroupPlaceRequest,
 ) -> GroupPlacePreviewResponse | GroupPlaceConfirmResponse:
-    group = await _get_group_by_code(session, code)
+    group = await _get_group_by_code(session, code, for_update=True)
     if group.host_user_id != host_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

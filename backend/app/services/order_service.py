@@ -14,6 +14,7 @@ from app.models.cart import CartItem
 from app.models.order import Order, OrderConfirmation, OrderItem
 from app.models.restaurant import Dish, Restaurant
 from app.models.user import User
+from app.schemas.auth import is_missing_delivery_name
 from app.schemas.commerce import CartItemOut
 from app.schemas.order import OrderItemOut, OrderOut, PreviewResponse
 from app.services.guardrail_service import (
@@ -223,11 +224,24 @@ def _validate_bundle_and_compute(
     return restaurant, dishes, item_outs, total, cart_hash
 
 
+def _require_delivery_name(user: User) -> str:
+    if is_missing_delivery_name(user.name):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "NAME_MISSING",
+                "message": "Ask user for full delivery name before preview.",
+            },
+        )
+    return " ".join((user.name or "").strip().split())
+
+
 async def preview_order(
     session: AsyncSession,
     user: User,
     confirm_high_value: bool = False,
 ) -> PreviewResponse:
+    delivery_name = _require_delivery_name(user)
     rows = await _load_cart_bundle(session, user.id)
     if not rows:
         raise HTTPException(
@@ -266,7 +280,10 @@ async def preview_order(
         items=item_outs,
         total=total,
         eta_minutes=eta_minutes,
+        delivery_name=delivery_name,
         delivery_address=user.address,
+        delivery_mobile=user.mobile,
+        name_missing=False,
         address_missing=not (user.address and user.address.strip()),
         mobile_missing=not (user.mobile and user.mobile.strip()),
         expires_at=confirmation.expires_at,
@@ -279,6 +296,7 @@ async def place_order(
     user: User,
     confirmation_id: str,
 ) -> OrderOut:
+    _require_delivery_name(user)
     conf_stmt = (
         select(OrderConfirmation)
         .where(OrderConfirmation.id == confirmation_id)
@@ -460,13 +478,16 @@ async def list_orders(
     session: AsyncSession,
     user: User,
     now: datetime | None = None,
+    limit: int = 20,
 ) -> list[OrderOut]:
+    safe_limit = min(max(int(limit), 1), 100)
     orders = list(
         (
             await session.execute(
                 select(Order)
                 .where(Order.user_id == user.id)
                 .order_by(Order.placed_at.desc(), Order.id.desc())
+                .limit(safe_limit)
             )
         ).scalars().all()
     )
