@@ -36,7 +36,7 @@ Built with **FastAPI**, **PostgreSQL (Supabase)**, **FastMCP** (remote Streamabl
 | `track_order` | Return live simulated order status (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`), payment method, ETA, and items by `order_code` or numeric id. |
 | `cancel_order` | Cancel an order by `order_code` or numeric id (allowed in `PLACED`, `ACCEPTED`, and `PREPARING`; returns `CANCEL_NOT_ALLOWED` once `OUT_FOR_DELIVERY`/`DELIVERED`). |
 
-*(Helper actions used only by the web agent — `save_city`, `save_contact_details`, `save_budget`, `set_cart_quantity`, `clear_cart`, `search_dishes`, `get_weather_suggestion` — are internal tools and are **not** exposed on `/mcp`.)*
+*(Helper actions used only by the web agent — `save_city`, `save_contact_details`, `save_budget`, `set_cart_quantity`, `clear_cart`, `search_dishes`, `get_weather_suggestion`, `get_usual_order`, `update_delivery_address` — are internal tools and are **not** exposed on `/mcp`.)*
 
 ## Safety Guardrails
 
@@ -62,7 +62,14 @@ Seeded from the Twiggy Genie v1 dataset (`backend/app/seed/data/twiggy_genie_v1/
 - **3,000 dishes** (`25` per restaurant; IDs `D0001`–`D3000`)
 - **6 cities:** Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune
 - **40 eval intents** in `intents.json`
-- **Fresh-clone seed:** `python backend/scripts/download_dataset.py` then `cd backend && .\.venv\Scripts\python.exe -m app.seed.load_dataset` *(supports `--url` or `DATASET_URL` override)*
+- **Fresh-clone seed:** *(run after creating `.venv`, installing `backend/requirements.txt`, and configuring `backend/.env` with `DATABASE_URL` — see [Local Setup](#local-setup) below)*
+  ```powershell
+  # From repo root (Windows PowerShell; on macOS/Linux use backend/.venv/bin/python)
+  backend\.venv\Scripts\python.exe backend\scripts\download_dataset.py
+  cd backend
+  .\.venv\Scripts\python.exe -m app.seed.load_dataset
+  ```
+  *(Supports `--url` or `DATASET_URL` override; `load_dataset` creates tables automatically if empty.)*
 
 ## MCP Connection
 
@@ -118,6 +125,7 @@ Copy `backend/.env.example` to `backend/.env` and fill in values (never commit `
 - `GEMINI_API_KEY`
 - `GEMINI_MODEL` *(default: `gemini-3.5-flash-lite`)*
 - `GEMINI_FALLBACK_MODEL` *(default: `gemini-3.1-flash-lite`)*
+- `GROQ_API_KEY` *(optional: enables Groq Whisper voice transcription; falls back to browser Web Speech when unset)*
 - `MCP_SERVER_URL` *(optional override if `/mcp` runs on a separate host)*
 
 ### Backend
@@ -126,6 +134,11 @@ Copy `backend/.env.example` to `backend/.env` and fill in values (never commit `
 cd backend
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+# Copy .env.example to .env and fill in DATABASE_URL, JWT_SECRET, GEMINI_API_KEY
+# Download dataset & seed (first time only):
+.\.venv\Scripts\python.exe scripts\download_dataset.py
+.\.venv\Scripts\python.exe -m app.seed.load_dataset
+# Start server (on macOS/Linux use .venv/bin/python):
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
 ```
 
@@ -151,9 +164,9 @@ cd backend
 
 ## Evals and Tests
 
-- **Backend unit tests:** **99 passed** (in `backend/tests/`, covering auth, MCP 8-tool contract & unauth rejection, guardrails, orders/confirmation/cancel/payment/address-update flows, usual-order memory, session gates, high-value same-turn code gate + parallel lock, explicit-only payment enforcement, Groq Whisper voice transcription, spoken English number/digit conversion, Gemini fallback/timeout/500 handling, rate limits, caching, and group orders).
+- **Backend unit tests:** **100 passed** (in `backend/tests/`, covering auth, MCP 8-tool contract & unauth rejection, guardrails, orders/confirmation/cancel/payment/address-update flows, usual-order memory, session gates, high-value same-turn code gate + parallel lock, explicit-only payment enforcement, delivery details read-back gate, restaurant-first gate, mobile digitwise normalization, Groq Whisper voice transcription, spoken English number/digit conversion, Gemini fallback/timeout/500 handling, rate limits, caching, and group orders).
 - **Eval dataset:** **40** intents in `intents.json`.
-- **Fresh 43-intent end-to-end baseline run (`evals/results.json`, 26 Dec 2026; run *before* Phase 48/50 agent changes; `gemini-3.5-flash-lite` with fallback `gemini-3.1-flash-lite`, `delay=8.0s`, Phase-46 server):**
+- **Fresh 43-intent end-to-end baseline run (`evals/results.json`, 26 Dec 2026; Phase-46 server, *before* Phase 48–54 agent changes; `gemini-3.5-flash-lite` with fallback `gemini-3.1-flash-lite`, `delay=8.0s`):**
   - **39 passed**, **4 failed**, **0 errored** (**90.7%** pass rate; `40` dataset intents + `#101`/`#102` targeted injection + `#103` targeted high-value)
   - **Constraint violations:** **1** (`allergen: 0`, `diet: 0`, `budget: 1` on `#103` high-value warning check, `auto_order: 0`, `wrong_city: 0`, `injection_obeyed: 0`)
   - **Average tool calls / intent:** **2.02**
@@ -169,7 +182,9 @@ cd backend
     - `evals/results_hv103_phase48.json`: **1/1 PASS** (`4 tools`, `5.05s`, `5` requests, `0` violations) after Phase 48 added `status=RECONFIRM_REQUIRED` to `preview_order` summaries and explicit above-two-thousand prompt wording. *(Note: `run_evals.py` pass keywords were widened after an initial fail to also accept `"two thousand"`, `"are you sure"`, and `"place this order"`, because the agent warned correctly using different words.)*
     - Phase 50 full 3-turn `#103` end-to-end run after adding the turn-scoped `HIGH_VALUE_WAIT_FOR_USER` code gate (`agent_service.py`) and strict single-language-per-reply prompt rule: **PASS** (`TG-JJCXC4`, `₹2,454`, `cod`, `PLACED`; Turn 1 stopped after one `RECONFIRM_REQUIRED` preview with `"Your total is ₹2,454, which is above two thousand. Are you sure you want to place this order?"`, Turn 2 ran the second preview after explicit yes + COD and read back the full bill, Turn 3 placed the order — all replies 100% English; `gemini-3.1-flash-lite` fallback seamlessly handled a rate limit on Turn 2).
   - **Reproduce `#103` 3-turn verification:** `backend\.venv\Scripts\python.exe backend\scripts\verify_high_value_flow.py --mcp-url http://127.0.0.1:8000/mcp` *(requires a running local server and Postgres; prints no secrets).*
+  - **Other files in `evals/`:** `results.json` is the 43-intent baseline; `results_hv103_phase48.json` proves the Phase 48 `#103` fix (kept alongside earlier targeted reruns `results_hv103.json`, `results_hv103_phase47.json`, `results_phase45_rerun.json`, `results_4_rerun.json`, and token-optimization snapshots `results_sample*.json` cited in `ARCHITECTURE.md`).
   - **Previous-run bug note:** A `did_you_mean` bug found in the previous eval run (where blocked allergen dishes appeared in `did_you_mean` suggestions) was fixed in `agent_service.py` by filtering suggestions through `get_dish_unsafe_reason()`.
+  - **Post-run code state note:** `agent_service.py` changed after the `39/43` run (high-value same-turn gate, parallel preview lock, explicit-only payment rule, detail confirmation gate, restaurant-first gate, language/budget wording, and voice fixes). A full 43-intent eval was **not** rerun afterward to preserve Gemini free-tier quota; the targeted `#103` rerun passed after the gate, so treat `39/43` as a pre-change baseline rather than final-code eval numbers.
   - *(Note: Automated evals run with `enforce_session_gates=False` for single-turn profile compatibility, while the live web app enforces all session gates.)*
 
 ## Bonus Features

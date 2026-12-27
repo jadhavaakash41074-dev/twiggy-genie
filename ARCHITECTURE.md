@@ -41,6 +41,11 @@ Prompts guide phrasing and UX flow, but an LLM can still forget a rule, hallucin
 - **`INVALID_MOBILE`:** `normalize_indian_mobile()` strips spaces, dashes, and `+91`/`91` prefixes and requires exactly `10` digits starting with `6`–`9`; `save_contact_details` rejects invalid input with `{"error": "INVALID_MOBILE", "received_digits": N, ...}` without saving or previewing.
 - **`suggested_budget` computed in code:** When a bill exceeds `user.budget`, `compute_suggested_budget(total)` computes `((total + 99) // 100) * 100` (exact ₹100 boundaries unchanged) and returns it inside the structured over-budget tool response so the model proposes an exact amount rather than guessing or nagging.
 - **Confirmation integrity & ₹2,000 gate:** `preview_order` rejects totals above ₹2,000 without `confirm_high_value=true`; `place_order` validates `confirmation_id` ownership, `used_at`, 5-minute TTL, and `cart_hash` inside a `FOR UPDATE` transaction.
+- **High-value same-turn code gate (`HIGH_VALUE_WAIT_FOR_USER`):** Once `preview_order` returns `RECONFIRM_REQUIRED` on a cart above ₹2,000, any further `preview_order` call in the **same user turn** is blocked in code without calling MCP; the gate resets on the next user turn so an explicit confirmation can trigger the second preview.
+- **Parallel preview lock per turn:** A per-turn `asyncio.Lock` wraps the `preview_order` gate check, MCP call, and `RECONFIRM_REQUIRED` latch so concurrent parallel preview calls in one step cannot both bypass the gate before it is set.
+- **Explicit payment rule (`PAYMENT_NOT_CHOSEN`):** Payment method is recorded only from the user's own words (`extract_explicit_payment_choice()`); model-supplied defaults like `cod` are stripped and blocked with `PAYMENT_NOT_CHOSEN` before MCP until the user chooses, after which only the chosen method is forwarded.
+- **Detail confirmation gate (`DETAILS_NOT_CONFIRMED`):** In the live Genie flow, `preview_order` and `place_order` are blocked until delivery name, mobile, and address are read back and confirmed with an explicit yes in a later turn (resetting whenever details or city are edited).
+- **Restaurant-first gate (`RESTAURANT_FIRST_REQUIRED`):** Broad mood/cuisine `search_dishes` calls are blocked until a restaurant is chosen (`get_menu` called), unless the user explicitly names a specific dish.
 
 ## Reliability
 
