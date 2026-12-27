@@ -1,4 +1,4 @@
-# 🧞 Twiggy Genie
+# 🍽️ Twiggy Genie
 
 **AI food ordering agent with code-enforced safety guardrails. Chat or speak in English or Hinglish.**
 
