@@ -147,6 +147,113 @@ def record_explicit_payment_choice(
     return None
 
 
+_AFFIRMATIVE_RE = re.compile(
+    r"\b(?:yes|yeah|yep|yup|haan|han|ha|sahi|correct|right|confirm(?:ed)?|ok|okay|theek(?:\s+hai)?|thik(?:\s+hai)?|pakka|bilkul|proceed|go\s+ahead)\b",
+    re.IGNORECASE,
+)
+_NEGATIVE_CONFIRM_RE = re.compile(
+    r"\b(?:no|nahi|nhi|nope|wrong|galat|change|update|edit|fix|not|wait|ruko|hold)\b",
+    re.IGNORECASE,
+)
+
+_SPECIFIC_DISH_WORDS = (
+    "pav bhaji", "masala dosa", "paper dosa", "rava dosa", "dosa", "idli", "vada",
+    "uttapam", "upma", "poha", "biryani", "paneer", "butter masala", "tikka",
+    "soya chaap", "chaap", "momo", "momos", "chole", "bhature", "rajma", "dal",
+    "makhani", "naan", "roti", "kulcha", "paratha", "pulao", "fried rice",
+    "noodles", "hakka", "schezwan", "manchurian", "spring roll", "burger", "pizza",
+    "pasta", "brownie", "gulab jamun", "rasgulla", "jalebi", "halwa", "kheer",
+    "lassi", "prawn", "fish", "chicken", "mutton", "egg", "kathi roll", "frankie",
+    "samosa", "kachori", "pakora", "pani puri", "bhel", "sev puri", "dahi puri",
+    "soup", "salad", "sandwich", "thali", "curry", "korma", "kadai", "maggi",
+    "khichdi", "sambar", "rasam", "ice cream", "cake", "pastry", "donut", "cookie",
+    "falooda", "kulfi", "chana", "palak", "aloo", "gobi", "bhindi", "tandoori",
+)
+
+
+def extract_explicit_yes(message: str) -> bool:
+    """Return True only when user gives an unambiguous affirmative without negation/correction."""
+    text = (message or "").strip()
+    if not text:
+        return False
+    if _NEGATIVE_CONFIRM_RE.search(text):
+        return False
+    return bool(_AFFIRMATIVE_RE.search(text))
+
+
+def record_details_confirmation(
+    session_gate: dict[str, Any] | None,
+    message: str,
+) -> bool:
+    """Set details_confirmed only on explicit user yes AFTER details read-back was sent."""
+    if session_gate is None or not session_gate.get("details_readback_sent"):
+        return False
+    if extract_explicit_yes(message):
+        session_gate["details_confirmed"] = True
+        return True
+    return False
+
+
+def reset_details_confirmation(session_gate: dict[str, Any] | None) -> None:
+    if session_gate is None:
+        return
+    session_gate["details_readback_sent"] = False
+    session_gate["details_confirmed"] = False
+
+
+def has_specific_dish_mention(message: str) -> bool:
+    low = (message or "").strip().lower()
+    if not low:
+        return False
+    return any(re.search(rf"\b{re.escape(term)}\b", low) for term in _SPECIFIC_DISH_WORDS)
+
+
+def _reply_mentions_mobile_digits(reply_low: str, mobile: str) -> bool:
+    m_digits = re.sub(r"\D+", "", mobile or "")
+    if len(m_digits) != 10:
+        return False
+    # Check plain or separator-grouped digits inside reply
+    compact_digits = re.sub(r"[\s,\-]+", "", reply_low)
+    if m_digits in compact_digits:
+        return True
+    # Check digit-by-digit English words (e.g. "nine eight seven six five four three two one zero")
+    spoken_seq = " ".join(_ONES[int(ch)] for ch in m_digits)
+    reply_words = re.sub(r"[^a-z0-9]+", " ", reply_low).strip()
+    if spoken_seq in reply_words:
+        return True
+    return False
+
+
+def mark_details_readback_if_present(
+    session_gate: dict[str, Any] | None,
+    user: User | None,
+    reply: str,
+) -> bool:
+    """Mark details_readback_sent when reply echoes name, mobile, and address."""
+    if session_gate is None or user is None or not reply:
+        return False
+    name = (user.name or "").strip()
+    mobile = (user.mobile or "").strip()
+    address = (user.address or "").strip()
+    if is_missing_delivery_name(name) or not mobile or not address:
+        return False
+    low = reply.lower()
+    if name.lower() not in low:
+        return False
+    if not _reply_mentions_mobile_digits(low, mobile):
+        return False
+    addr_first = address.split(",", 1)[0].strip().lower()
+    addr_ok = bool(addr_first and addr_first in low)
+    if not addr_ok:
+        addr_tokens = [tok for tok in re.findall(r"[a-z0-9]{3,}", address.lower())]
+        hits = sum(1 for tok in addr_tokens if tok in low)
+        addr_ok = bool(addr_tokens and hits >= min(2, len(addr_tokens)))
+    if not addr_ok:
+        return False
+    session_gate["details_readback_sent"] = True
+    return True
+
+
 def get_session_gate(thread_id: str) -> dict[str, Any]:
     gate = _session_gates.get(thread_id)
     if gate is None:
@@ -155,6 +262,9 @@ def get_session_gate(thread_id: str) -> dict[str, Any]:
             "budget_decided": False,
             "budget_no_limit": False,
             "payment_method": None,
+            "details_readback_sent": False,
+            "details_confirmed": False,
+            "chosen_restaurant_id": None,
         }
         _session_gates[thread_id] = gate
         while len(_session_gates) > MAX_SESSION_GATES:
@@ -448,10 +558,10 @@ Language:
 Workflow & Rules:
 - Never auto-order.
 - City: Demo users start with city empty. If profile city is 'not set' and not named in the user's message, ask ONE clarifying question FIRST listing all 6 cities (Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune) — do NOT call search_restaurants or search_dishes before city is known. Even for a logged-in user with a saved city, confirm ONCE per session ("Aap Mumbai se order kar rahe ho?" / "Are you ordering from Mumbai?") and call save_city(city) once confirmed. Never assume a city silently. On CITY_NOT_CONFIRMED, ask to confirm the city first. When user names/changes a city (incl. Bombay->Mumbai, Bangalore->Bengaluru, Madras->Chennai), call save_city(city) first, then search that city. If city is unsupported, say honestly we serve only those 6 cities and ask again. If save_city warns about a cart from the old city, ask before clearing or ordering.
-- Budget: Do not assume veg. After city is confirmed and before/at first dish selection (if budget not yet decided this session), ask ONCE: Hinglish "Budget range kya rakhen? three hundred, five hundred, one thousand, ya no limit?" / English "What's your budget for this meal? Around ₹300, ₹500, or ₹1,000? (or no limit)" Save budget ONLY via save_budget from an explicit user answer (call save_budget() with no budget for "no limit"). NEVER infer or auto-set budget from dish price or cart total. If set, mention it naturally. On BUDGET_NOT_DECIDED, ask for budget first.
-- Restaurant-first rule: For cuisine/category/mood requests (South Indian, Chinese, North Indian, snacks, desserts, etc.), ONLY call search_restaurants(cuisine=..., limit=5) — results are sorted nearest first. Do NOT call get_menu in the same turn (nor search_dishes) unless user named a specific restaurant or explicitly asked for the nearest one. Reply briefly listing 2-4 open restaurants with distance km, ETA min, rating, and price range if available, then ask which restaurant they want ("Which restaurant would you like?" / "Konsa restaurant chunein?").
+- Budget: Do not assume veg. After city is confirmed and before/at first dish selection (if budget not yet decided this session), ask ONCE: Hinglish "Kharcha kitna rakhen? three hundred, five hundred, one thousand, ya no limit?" / English "What's your budget for this meal? Around ₹300, ₹500, or ₹1,000? (or no limit)" (On screen "Budget" label is fine; in voice/spoken output NEVER say the word "budget", say "kharcha".) Save budget ONLY via save_budget from an explicit user answer (call save_budget() with no budget for "no limit"). NEVER infer or auto-set budget from dish price or cart total. If set, mention it naturally. On BUDGET_NOT_DECIDED, ask for budget first.
+- Restaurant-first rule: For cuisine/category/mood requests (South Indian, Chinese, North Indian, snacks, desserts, spicy, etc.), ONLY call search_restaurants(cuisine=..., limit=5) — results are sorted nearest first. Do NOT call get_menu in the same turn (nor search_dishes) unless user named a specific restaurant or explicitly asked for the nearest one. On RESTAURANT_FIRST_REQUIRED, call search_restaurants first, present nearest matching restaurants with name, distance km, and ETA, and ask which restaurant they want ("Which restaurant would you like?" / "Konsa restaurant chunein?").
 - Nearest rule: If user explicitly asks for the nearest/closest place ("nearest", "sabse nazdeek", "nazdeek wala"), call search_restaurants(cuisine=..., limit=5), pick the FIRST open restaurant (nearest), state its name, distance km, and ETA, then call get_menu for that exact restaurant_id right away.
-- Dish-first rule: For specific dish cravings (masala dosa, pav bhaji, soya chaap, paneer tikka, biryani, momos), call search_dishes first and ALWAYS mention each dish's restaurant name, distance km, ETA min, and rating (never list a dish without its restaurant context). If did_you_mean has 1 clear match, you may search it and mention the exact dish name so the user can catch any mishearing; if multiple close matches or low confidence, ask "Did you mean X or Y?" (e.g. "Aapka matlab X tha ya Y?") and NEVER add a guessed dish to cart. Voice "haan" only confirms an order AFTER preview_order is already shown with exact address and mobile.
+- Dish-first rule: For specific dish cravings (masala dosa, pav bhaji, soya chaap, paneer tikka, biryani, momos), call search_dishes first, show the matching restaurants serving it with dish price, restaurant name, distance km, ETA min, and rating (never dump a dish list without restaurant context), and ask the user to pick a restaurant before loading its full menu. If did_you_mean has 1 clear match, you may search it and mention the exact dish name so the user can catch any mishearing; if multiple close matches or low confidence, ask "Did you mean X or Y?" (e.g. "Aapka matlab X tha ya Y?") and NEVER add a guessed dish to cart. Voice "haan" only confirms an order AFTER preview_order is already shown with exact address and mobile.
 - Menu header rule: After a restaurant is chosen, call get_menu with its exact restaurant_id (never a restaurant name) and start your reply with the restaurant name, distance km, and ETA. Never suggest closed restaurants for ordering.
 - No-loop rule: AT MOST 2 search attempts per turn (retry at most once with a broader query; never loop 3-4 empty searches).
 - Filter mapping: Do NOT text-search "jain" (rely on profile + veg_only=true), "light" (use max_price, max_spice=1, or Healthy cuisine), or "gluten free" (rely on gluten allergen filter).
@@ -860,12 +970,39 @@ _HINDI_AMOUNT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+_ENGLISH_DIGIT_WORDS_MAP = {
+    "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}
+_ENGLISH_TENS_MAP = {
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+_ENGLISH_TEENS_MAP = {
+    "ten": "10", "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14",
+    "fifteen": "15", "sixteen": "16", "seventeen": "17", "eighteen": "18", "nineteen": "19",
+}
+_PHONE_WORD_TOKEN_RE = re.compile(
+    r"(?:\+?\s*91[\s,\-]+)?"
+    r"(?:(?:\d{1,10}|zero|oh|one|two|three|four|five|six|seven|eight|nine|"
+    r"ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s,\-]+){1,14}"
+    r"(?:\d{1,10}|zero|oh|one|two|three|four|five|six|seven|eight|nine|"
+    r"ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)",
+    re.IGNORECASE,
+)
 _MOBILE_SPOKEN_RE = re.compile(
-    r"(?<!\d)(?:(?P<cc>\+?91)[\s\-]?)?(?P<num>[6-9](?:[\s\-]?\d){9})(?!\d)"
+    r"(?<![₹\d])(?<!Rs\s)(?<!Rs\.\s)(?:(?P<cc>\+?91)[\s,\-]?)?(?P<num>[6-9](?:[\s,\-]?\d){9})(?!\d)"
 )
 _ORDER_CODE_SPOKEN_RE = re.compile(r"\b(TG|GRP)[\s\-]([A-Z0-9]{4,8})\b")
 _ORDER_ID_SPOKEN_RE = re.compile(r"\border(?:\s+id)?\s*#?(\d{1,6})\b", re.IGNORECASE)
 _PIN_CODE_SPOKEN_RE = re.compile(r"(?<![₹\d])(?<!Rs\s)(?<!Rs\.\s)\b([1-9]\d{5})\b", re.IGNORECASE)
+_BUDGET_QUESTION_SPOKEN_RE = re.compile(
+    r"(?:what'?s\s+your\s+budget(?:\s+for\s+this\s+meal)?[^.?!]*\?|budget\s+range\s+kya\s+rakhen[^.?!]*\?|budget\s+kitna\s+rakhen[^.?!]*\?)",
+    re.IGNORECASE,
+)
+_SPOKEN_BUDGET_PROMPT = "Kharcha kitna rakhen? three hundred, five hundred, one thousand, ya no limit?"
 
 
 def _digits_to_words(digits: str) -> str:
@@ -876,8 +1013,84 @@ def _code_to_spoken_chars(code: str) -> str:
     return " ".join(_ONES[int(ch)] if ch.isdigit() else ch for ch in code)
 
 
+def _collapse_phone_word_tokens(raw_match: str) -> tuple[str, str] | None:
+    """If a mixed digit+word sequence encodes an exact 10-digit Indian mobile, return (prefix, digits)."""
+    tokens = [t.lower() for t in re.split(r"[\s,\-]+", raw_match.strip()) if t]
+    if not tokens:
+        return None
+    has_word = any(not t.isdigit() and not t.startswith("+") for t in tokens)
+    if not has_word:
+        return None
+    prefix = ""
+    if tokens[0] == "+91":
+        prefix = "+91"
+        tokens = tokens[1:]
+    elif tokens[0] == "91" and len(tokens) > 2:
+        # Check if remaining already yields 10 digits
+        pass
+    out = ""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.isdigit():
+            out += tok
+            i += 1
+        elif tok in _ENGLISH_DIGIT_WORDS_MAP:
+            out += _ENGLISH_DIGIT_WORDS_MAP[tok]
+            i += 1
+        elif tok in _ENGLISH_TEENS_MAP:
+            out += _ENGLISH_TEENS_MAP[tok]
+            i += 1
+        elif tok in _ENGLISH_TENS_MAP:
+            val = _ENGLISH_TENS_MAP[tok]
+            if i + 1 < len(tokens) and tokens[i + 1] in _ENGLISH_DIGIT_WORDS_MAP and tokens[i + 1] not in ("zero", "oh"):
+                val += int(_ENGLISH_DIGIT_WORDS_MAP[tokens[i + 1]])
+                i += 2
+            else:
+                i += 1
+            out += str(val)
+        else:
+            return None
+    if not prefix and out.startswith("91") and len(out) == 12:
+        prefix = "91"
+        out = out[2:]
+    if len(out) == 10 and out[0] in "6789":
+        return prefix, out
+    return None
+
+
+def normalize_mobiles_plain_digits(text: str) -> str:
+    """Normalize grouped/comma/+91/partly-worded 10-digit Indian mobiles to plain digits."""
+    s = str(text or "")
+
+    def _repl_mixed(m: re.Match[str]) -> str:
+        # Never touch currency amounts
+        start = m.start()
+        if start > 0 and s[start - 1] in "₹":
+            return m.group(0)
+        res = _collapse_phone_word_tokens(m.group(0))
+        if res is None:
+            return m.group(0)
+        pfx, digits = res
+        return f"{pfx} {digits}" if pfx else digits
+
+    s = _PHONE_WORD_TOKEN_RE.sub(_repl_mixed, s)
+
+    def _repl_grouped(m: re.Match[str]) -> str:
+        cc = m.group("cc") or ""
+        digits = re.sub(r"\D+", "", m.group("num"))
+        if len(digits) != 10:
+            return m.group(0)
+        return f"{cc} {digits}" if cc else digits
+
+    s = _MOBILE_SPOKEN_RE.sub(_repl_grouped, s)
+    return s
+
+
 def convert_ids_and_phones_to_spoken_digits(text: str) -> str:
-    """Convert phone numbers, order codes/IDs, and 6-digit PINs digit-by-digit before amount rules."""
+    """Convert phone numbers (any grouping), order codes/IDs, and 6-digit PINs digit-by-digit before amount rules."""
+    s = normalize_mobiles_plain_digits(str(text or ""))
+
     def _repl_mobile(m: re.Match[str]) -> str:
         cc = m.group("cc") or ""
         digits = re.sub(r"\D+", "", m.group("num"))
@@ -895,7 +1108,7 @@ def convert_ids_and_phones_to_spoken_digits(text: str) -> str:
         body = _code_to_spoken_chars(m.group(2).upper())
         return f"{pfx}, {body}"
 
-    s = _MOBILE_SPOKEN_RE.sub(_repl_mobile, str(text or ""))
+    s = _MOBILE_SPOKEN_RE.sub(_repl_mobile, s)
     s = _ORDER_CODE_SPOKEN_RE.sub(_repl_code, s)
     s = _ORDER_ID_SPOKEN_RE.sub(lambda m: f"order {_digits_to_words(m.group(1))}", s)
     s = _PIN_CODE_SPOKEN_RE.sub(lambda m: _digits_to_words(m.group(1)), s)
@@ -920,11 +1133,13 @@ def _clean_for_speech(text: str, *, strip_eta: bool = True) -> str:
     if strip_eta:
         s = _ETA_CLAUSE_RE.sub("", s)
     s = _EMOJI_RE.sub("", s)
+    s = _BUDGET_QUESTION_SPOKEN_RE.sub(_SPOKEN_BUDGET_PROMPT, s)
     s = convert_ids_and_phones_to_spoken_digits(s)
     s = convert_hindi_amounts_to_english(s)
     s = re.sub(r"₹\s*(\d+(?:,\d+)*(?:\.\d+)?)", lambda m: number_to_english_words(m.group(1)), s)
     s = re.sub(r"\bRs\.?\s*(\d+(?:,\d+)*(?:\.\d+)?)", lambda m: number_to_english_words(m.group(1)), s, flags=re.IGNORECASE)
     s = re.sub(r"\b(?:rupees?|rupaye|rupaya|rupaiya|inr)\b", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\bbudget\b", "kharcha", s, flags=re.IGNORECASE)
     s = re.sub(r"\b(\d+(?:,\d+)*(?:\.\d+)?)\s*km\b", lambda m: f"{number_to_english_words(m.group(1))} kilometre", s, flags=re.IGNORECASE)
     s = re.sub(r"\b(\d+)\s*(?:mins?|minutes?)\b", lambda m: f"{number_to_english_words(m.group(1))} minute", s, flags=re.IGNORECASE)
     s = re.sub(r"\b\d+(?:,\d+)*(?:\.\d+)?\b", lambda m: number_to_english_words(m.group(0)), s)
@@ -1613,6 +1828,29 @@ def _make_mcp_tool(
                 await on_event({"type": "tool_result", "tool": tool_name, "summary": summary})
             return json.dumps(err_payload)
 
+        # Enforce delivery details read-back + user confirmation gate (live Genie flow only; MCP unaffected).
+        if tool_name in ("preview_order", "place_order") and session_gate is not None:
+            if not session_gate.get("details_confirmed"):
+                err_payload = {
+                    "error": "DETAILS_NOT_CONFIRMED",
+                    "name": user.name if user else None,
+                    "mobile": user.mobile if user else None,
+                    "address": user.address if user else None,
+                    "message": (
+                        "Read back full delivery name, mobile number (plain digits on screen; spoken digit by digit), "
+                        "and full delivery address to the user, then wait for explicit yes in the next turn "
+                        "before previewing or placing the order."
+                    ),
+                }
+                summary = "ERROR: DETAILS_NOT_CONFIRMED"
+                recorded_calls.append(
+                    AgentToolCall(tool=tool_name, args=safe_args, result_summary=summary)
+                )
+                if on_event is not None:
+                    await on_event({"type": "tool_start", "tool": tool_name, "args": safe_args})
+                    await on_event({"type": "tool_result", "tool": tool_name, "summary": summary})
+                return json.dumps(err_payload)
+
         # Per-turn duplicate call guard (read tools only)
         if turn_cache is not None and tool_name in _TURN_DEDUPE_TOOLS and dedupe_key in turn_cache:
             cached_payload = turn_cache[dedupe_key]
@@ -1665,6 +1903,12 @@ def _make_mcp_tool(
                             else sum(int(i.get("quantity") or 0) for i in items if isinstance(i, dict))
                         ),
                     }
+
+            # Record chosen restaurant once get_menu succeeds so restaurant-first gate opens.
+            if tool_name == "get_menu" and session_gate is not None:
+                rid = clean_args.get("restaurant_id")
+                if isinstance(rid, str) and rid.strip():
+                    session_gate["chosen_restaurant_id"] = rid.strip()
 
             # Latch turn-scoped high-value gate when MCP returns RECONFIRM_REQUIRED.
             if tool_name == "preview_order" and isinstance(payload, dict):
@@ -1773,6 +2017,7 @@ def _make_save_contact_tool(
     recorded_calls: list[AgentToolCall],
     secrets: list[str],
     on_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    session_gate: dict[str, Any] | None = None,
 ) -> StructuredTool:
     async def _save_contact_details(
         name: str | None = None,
@@ -1901,6 +2146,7 @@ def _make_save_contact_tool(
         if "mobile" in updates:
             saved_fields.append("mobile")
         summary = f"Saved {', '.join(saved_fields)}"
+        reset_details_confirmation(session_gate)
         recorded_calls.append(
             AgentToolCall(
                 tool="save_contact_details",
@@ -2134,6 +2380,7 @@ def _make_save_city_tool(
         summary = f"City saved: {canonical}"
         if session_gate is not None:
             session_gate["city_confirmed"] = True
+            reset_details_confirmation(session_gate)
         recorded_calls.append(
             AgentToolCall(tool="save_city", args=safe_args, result_summary=summary)
         )
@@ -2223,6 +2470,7 @@ def _make_search_dishes_tool(
     turn_cache: dict[str, Any] | None = None,
     enable_ttl_cache: bool = False,
     session_gate: dict[str, Any] | None = None,
+    user_message: str | None = None,
 ) -> StructuredTool:
     async def _search_dishes(
         query: str,
@@ -2263,6 +2511,32 @@ def _make_search_dishes_tool(
                     "error": "CITY_NOT_CONFIRMED",
                     "city": city_hint,
                     "message": f"Confirm saved city first: ask 'Aap {city_hint} se order kar rahe ho?' and call save_city once confirmed.",
+                }
+            )
+
+        # Restaurant-first gate: block broad/mood search_dishes until a restaurant is chosen,
+        # unless the user named a specific dish in this message or query.
+        if (
+            session_gate is not None
+            and not session_gate.get("chosen_restaurant_id")
+            and not has_specific_dish_mention(user_message or "")
+            and not has_specific_dish_mention(query or "")
+        ):
+            summary = "ERROR: RESTAURANT_FIRST_REQUIRED"
+            recorded_calls.append(
+                AgentToolCall(tool="search_dishes", args=safe_args, result_summary=summary)
+            )
+            if on_event is not None:
+                await on_event({"type": "tool_start", "tool": "search_dishes", "args": safe_args})
+                await on_event({"type": "tool_result", "tool": "search_dishes", "summary": summary})
+            return json.dumps(
+                {
+                    "error": "RESTAURANT_FIRST_REQUIRED",
+                    "message": (
+                        "Call search_restaurants first, present nearest matching restaurants "
+                        "with name, distance km, and ETA, and ask the user to choose a restaurant "
+                        "before showing dishes."
+                    ),
                 }
             )
 
@@ -2664,6 +2938,7 @@ async def run_agent_turn(
         else (get_session_gate(_turn_thread_id) if _enforce_gates else None)
     )
     record_explicit_payment_choice(active_gate, message)
+    record_details_confirmation(active_gate, message)
     llm_time_s = 0.0
     turn_in_tokens: int | None = None
     turn_out_tokens: int | None = None
@@ -2708,7 +2983,7 @@ async def run_agent_turn(
                         session_gate=active_gate,
                     )
                 )
-            tools.append(_make_save_contact_tool(db, user, recorded_calls, secrets))
+            tools.append(_make_save_contact_tool(db, user, recorded_calls, secrets, session_gate=active_gate))
             tools.append(_make_set_cart_quantity_tool(db, user, recorded_calls, secrets))
             tools.append(_make_clear_cart_tool(db, user, recorded_calls, secrets))
             tools.append(_make_save_city_tool(db, user, recorded_calls, secrets, session_gate=active_gate))
@@ -2722,6 +2997,7 @@ async def run_agent_turn(
                     turn_cache=turn_cache,
                     enable_ttl_cache=use_ttl_cache,
                     session_gate=active_gate,
+                    user_message=message,
                 )
             )
             tools.append(_make_get_weather_suggestion_tool(user, recorded_calls, secrets))
@@ -2895,8 +3171,10 @@ async def run_agent_turn(
     reply = ""
     for msg in reversed(messages):
         if isinstance(msg, AIMessage):
-            reply = _extract_reply_text(msg.content)
+            reply = normalize_mobiles_plain_digits(_extract_reply_text(msg.content))
             break
+
+    mark_details_readback_if_present(active_gate, user, reply)
 
     logger.info(
         _format_turn_timing_log(
@@ -2955,6 +3233,7 @@ async def stream_agent_turn(
         else (get_session_gate(_turn_thread_id) if _enforce_gates else None)
     )
     record_explicit_payment_choice(active_gate, message)
+    record_details_confirmation(active_gate, message)
     llm_calls_count = 0
     llm_time_s = 0.0
     turn_in_tokens: int | None = None
@@ -3014,6 +3293,7 @@ async def stream_agent_turn(
                         recorded_calls,
                         secrets,
                         on_event=_emit,
+                        session_gate=active_gate,
                     )
                 )
                 tools.append(
@@ -3065,6 +3345,7 @@ async def stream_agent_turn(
                         turn_cache=turn_cache,
                         enable_ttl_cache=use_ttl_cache,
                         session_gate=active_gate,
+                        user_message=message,
                     )
                 )
                 tools.append(
@@ -3268,8 +3549,10 @@ async def stream_agent_turn(
             reply = ""
             for msg in reversed(messages):
                 if isinstance(msg, AIMessage):
-                    reply = _extract_reply_text(msg.content)
+                    reply = normalize_mobiles_plain_digits(_extract_reply_text(msg.content))
                     break
+
+            mark_details_readback_if_present(active_gate, user, reply)
 
             spoken = _scrub_secrets(
                 build_spoken_summary(reply, captured_tool_results),

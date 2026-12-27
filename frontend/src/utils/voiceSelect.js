@@ -114,3 +114,135 @@ export function resolveRecognitionLang(langCode) {
     ? langCode
     : DEFAULT_RECOGNITION_LANG;
 }
+
+export const SPOKEN_BUDGET_PROMPT =
+  "Kharcha kitna rakhen? three hundred, five hundred, one thousand, ya no limit?";
+
+const ENGLISH_DIGIT_WORDS = {
+  zero: "0",
+  oh: "0",
+  one: "1",
+  two: "2",
+  three: "3",
+  four: "4",
+  five: "5",
+  six: "6",
+  seven: "7",
+  eight: "8",
+  nine: "9",
+};
+const ENGLISH_TEENS = {
+  ten: "10",
+  eleven: "11",
+  twelve: "12",
+  thirteen: "13",
+  fourteen: "14",
+  fifteen: "15",
+  sixteen: "16",
+  seventeen: "17",
+  eighteen: "18",
+  nineteen: "19",
+};
+const ENGLISH_TENS = {
+  twenty: 20,
+  thirty: 30,
+  forty: 40,
+  fifty: 50,
+  sixty: 60,
+  seventy: 70,
+  eighty: 80,
+  ninety: 90,
+};
+
+const PHONE_WORD_TOKEN_RE =
+  /(?:\+?\s*91[\s,\-]+)?(?:(?:\d{1,10}|zero|oh|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)[\s,\-]+){1,14}(?:\d{1,10}|zero|oh|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)/gi;
+
+const MOBILE_GROUPED_RE =
+  /(?<![₹\d])(?<!Rs\s)(?<!Rs\.\s)(?:(\+?91)[\s,\-]?)?([6-9](?:[\s,\-]?\d){9})(?!\d)/g;
+
+function collapsePhoneWordTokens(rawMatch) {
+  const tokens = String(rawMatch || "")
+    .trim()
+    .split(/[\s,\-]+/)
+    .map((t) => t.toLowerCase())
+    .filter(Boolean);
+  if (tokens.length === 0) return null;
+  if (!tokens.some((t) => !/^\d+$/.test(t) && !t.startsWith("+"))) return null;
+
+  let prefix = "";
+  let i = 0;
+  if (tokens[0] === "+91") {
+    prefix = "+91";
+    i = 1;
+  }
+  let out = "";
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (/^\d+$/.test(tok)) {
+      out += tok;
+      i += 1;
+    } else if (tok in ENGLISH_DIGIT_WORDS) {
+      out += ENGLISH_DIGIT_WORDS[tok];
+      i += 1;
+    } else if (tok in ENGLISH_TEENS) {
+      out += ENGLISH_TEENS[tok];
+      i += 1;
+    } else if (tok in ENGLISH_TENS) {
+      let val = ENGLISH_TENS[tok];
+      const next = tokens[i + 1];
+      if (next && next in ENGLISH_DIGIT_WORDS && next !== "zero" && next !== "oh") {
+        val += Number(ENGLISH_DIGIT_WORDS[next]);
+        i += 2;
+      } else {
+        i += 1;
+      }
+      out += String(val);
+    } else {
+      return null;
+    }
+  }
+  if (!prefix && out.startsWith("91") && out.length === 12) {
+    prefix = "91";
+    out = out.slice(2);
+  }
+  if (out.length === 10 && /^[6-9]/.test(out)) {
+    return { prefix, digits: out };
+  }
+  return null;
+}
+
+export function normalizeMobilesPlainDigits(raw) {
+  let s = String(raw || "");
+  s = s.replace(PHONE_WORD_TOKEN_RE, (match, offset) => {
+    if (offset > 0 && s[offset - 1] === "₹") return match;
+    const collapsed = collapsePhoneWordTokens(match);
+    if (!collapsed) return match;
+    return collapsed.prefix ? `${collapsed.prefix} ${collapsed.digits}` : collapsed.digits;
+  });
+  s = s.replace(MOBILE_GROUPED_RE, (match, cc, num) => {
+    const digits = String(num || "").replace(/\D+/g, "");
+    if (digits.length !== 10) return match;
+    return cc ? `${cc} ${digits}` : digits;
+  });
+  return s;
+}
+
+const FINAL_ORDER_NOTICE_RE =
+  /order\s+(?:has\s+been\s+|is\s+)?placed|placed\s+successfully|order\s+confirmed|accepted\s+by\s+(?:the\s+)?restaurant|being\s+prepared|out\s+for\s+delivery|has\s+been\s+delivered|has\s+been\s+cancelled|order\s+cancelled/i;
+
+const EXPECTS_INPUT_RE =
+  /\?\s*$|which\s+(?:one|restaurant)|choose|select|batao|bataiye|chunein|would\s+you\s+like|shall\s+i|should\s+i|please\s+share|let\s+me\s+know|anything\s+else|aur\s+kuch|are\s+you\s+sure|pakka\s+order/i;
+
+/**
+ * Decide whether hands-free auto-mic should start 5s after TTS finishes.
+ * Never auto-starts after final order confirmations or tracking status updates.
+ */
+export function shouldAutoStartMic(replyText, { isFinalOrderNotice = false } = {}) {
+  if (isFinalOrderNotice) return false;
+  const text = String(replyText || "").trim();
+  if (!text) return false;
+  if (text.endsWith("?")) return true;
+  if (FINAL_ORDER_NOTICE_RE.test(text)) return false;
+  return EXPECTS_INPUT_RE.test(text);
+}
+

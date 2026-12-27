@@ -20,6 +20,7 @@ import { useChat } from "./hooks/useChat.js";
 import { useVoice } from "./hooks/useVoice.js";
 import { transliterateToRoman } from "./utils/transliterate.js";
 import { correctVoiceTranscript } from "./utils/voiceCorrect.js";
+import { normalizeMobilesPlainDigits } from "./utils/voiceSelect.js";
 
 const TOKEN_KEY = "twiggy_token";
 const ANNOUNCED_KEY = "twiggy_announced_stages";
@@ -161,7 +162,9 @@ export default function App() {
     token,
     onFinalTranscript: (heard) => {
       setInterimText("");
-      const corrected = correctVoiceTranscript(heard || "").trim();
+      const corrected = normalizeMobilesPlainDigits(
+        correctVoiceTranscript(heard || "").trim()
+      ).trim();
       if (corrected && sendMessageRef.current) {
         sendMessageRef.current(corrected, { viaVoice: true });
       }
@@ -217,7 +220,10 @@ export default function App() {
         const spokenText =
           messages[i].spoken || String(messages[i].content || "").slice(0, 200);
         if (spokenText) {
-          voice.speak(spokenText);
+          voice.speak(spokenText, {
+            allowAutoMic: true,
+            replyText: String(messages[i].content || ""),
+          });
         }
         break;
       }
@@ -244,7 +250,7 @@ export default function App() {
         const notice = STAGE_CHAT_MESSAGES[status](code);
         pushGenieNotice(notice);
         if (voiceSpeakRef.current) {
-          voiceSpeakRef.current(notice);
+          voiceSpeakRef.current(notice, { allowAutoMic: false });
         }
       }
     },
@@ -700,6 +706,17 @@ export default function App() {
           >
             {voice.voiceEnabled ? "🔊 Voice on" : "🔇 Voice off"}
           </button>
+          {voice.voiceEnabled && voice.recognitionSupported && (
+            <button
+              type="button"
+              className={`icon-btn hands-free-toggle ${voice.handsFreeEnabled ? "on" : ""}`}
+              onClick={voice.toggleHandsFreeEnabled}
+              aria-pressed={voice.handsFreeEnabled}
+              title="Automatically listen 5 seconds after Genie finishes a question"
+            >
+              {voice.handsFreeEnabled ? "🎙️ Hands-free on" : "🎙️ Hands-free off"}
+            </button>
+          )}
           <button
             type="button"
             className="icon-btn mobile-cart-toggle"

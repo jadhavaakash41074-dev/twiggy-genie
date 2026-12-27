@@ -5,9 +5,11 @@ import {
   DEFAULT_RECOGNITION_LANG,
   DEFAULT_UTTERANCE_LANG,
   isAllowedVoiceLang,
+  normalizeMobilesPlainDigits,
   resolveRecognitionLang,
   resolveSpeechTarget,
   selectBestFemaleVoice,
+  shouldAutoStartMic,
 } from "../src/utils/voiceSelect.js";
 
 test("picks en-IN over es-ES, zh-CN, hi-IN, and en-US voices", () => {
@@ -86,4 +88,35 @@ test("resolveRecognitionLang enforces explicit hi-IN or en-IN", () => {
   assert.equal(resolveRecognitionLang(""), DEFAULT_RECOGNITION_LANG);
   assert.equal(resolveRecognitionLang("es-ES"), "hi-IN");
   assert.equal(resolveRecognitionLang(undefined), "hi-IN");
+});
+
+test("normalizeMobilesPlainDigits handles Indian comma grouping, +91 spaced, and partly-worded mobiles", () => {
+  assert.equal(normalizeMobilesPlainDigits("Call 72,33,45,67,89 now"), "Call 7233456789 now");
+  assert.equal(normalizeMobilesPlainDigits("Call +91 72 33 45 67 89"), "Call +91 7233456789");
+  assert.equal(
+    normalizeMobilesPlainDigits("Mobile: seventy two 33 45 67 89"),
+    "Mobile: 7233456789"
+  );
+  assert.equal(normalizeMobilesPlainDigits("Bill is ₹476"), "Bill is ₹476");
+});
+
+test("shouldAutoStartMic only triggers when reply expects input, never after final order/tracking updates", () => {
+  assert.equal(shouldAutoStartMic("Which restaurant would you like?"), true);
+  assert.equal(shouldAutoStartMic("Please share your delivery address"), true);
+  assert.equal(
+    shouldAutoStartMic("Your order TG-AB12CD has been placed successfully. Enjoy your meal!"),
+    false
+  );
+  assert.equal(
+    shouldAutoStartMic("Order TG-AB12CD is out for delivery."),
+    false
+  );
+  assert.equal(
+    shouldAutoStartMic("Order TG-AB12CD has been delivered."),
+    false
+  );
+  assert.equal(
+    shouldAutoStartMic("Anything else?", { isFinalOrderNotice: true }),
+    false
+  );
 });

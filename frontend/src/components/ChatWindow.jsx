@@ -228,6 +228,7 @@ export default function ChatWindow({
   function submitMessage(text) {
     const trimmed = transliterateToRoman(text.trim());
     if (!trimmed || streaming) return;
+    voice?.cancelAutoMic?.();
     voice?.stopSpeaking?.();
     voice?.stopListening?.();
     setInput("");
@@ -500,6 +501,17 @@ export default function ChatWindow({
         </div>
       )}
 
+      {voice?.autoMicCountdown !== null && voice?.autoMicCountdown !== undefined && (
+        <button
+          type="button"
+          className="auto-mic-countdown"
+          onClick={() => voice?.cancelAutoMic?.()}
+          aria-live="polite"
+        >
+          🎙️ Listening in {voice.autoMicCountdown}s… (tap to cancel)
+        </button>
+      )}
+
       <form
         className="composer"
         onSubmit={(e) => {
@@ -510,7 +522,12 @@ export default function ChatWindow({
         <input
           type="text"
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => {
+            if (e.target.value) {
+              voice?.pauseHandsFreeThisTurn?.();
+            }
+            setInput(e.target.value);
+          }}
           onKeyDown={handleKeyDown}
           placeholder={
             voice?.processing

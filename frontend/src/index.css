@@ -2997,3 +2997,31 @@ textarea {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---------- Phase 53: Hands-free auto-mic countdown ---------- */
+.hands-free-toggle.on {
+  background: var(--green-soft);
+  border-color: var(--green);
+  color: var(--green-dark);
+}
+
+.auto-mic-countdown {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: calc(100% - 24px);
+  margin: 0 12px 8px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid #f2cfa6;
+  background: var(--saffron-soft);
+  color: #9e4f0e;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.auto-mic-countdown:hover {
+  background: #fae3c6;
+}

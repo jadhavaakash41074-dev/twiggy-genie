@@ -5564,6 +5564,16 @@ async def test_phase42_session_gates_city_budget_payment_and_spoken_words():
     mcp_mock.call_tool.assert_not_called()
 
     assert ag.record_explicit_payment_choice(gate, "I will pay with UPI") == "upi"
+    # Details confirmation gate blocks preview until read-back + explicit yes
+    r_p3_det = json.loads(await preview_tool.ainvoke({"payment_method": "cod"}))
+    assert r_p3_det["error"] == "DETAILS_NOT_CONFIRMED"
+    mcp_mock.call_tool.assert_not_called()
+
+    assert ag.mark_details_readback_if_present(
+        gate, user, f"Confirming delivery to {user.name}, {user.mobile}, {user.address}?"
+    ) is True
+    assert ag.record_details_confirmation(gate, "yes, correct") is True
+
     r_p4 = json.loads(await preview_tool.ainvoke({"payment_method": "cod"}))
     assert gate["payment_method"] == "upi"
     assert r_p4["payment_method"] == "upi"
@@ -5609,7 +5619,7 @@ async def test_phase42_session_gates_city_budget_payment_and_spoken_words():
 
     # 6. Prompt gates present
     assert "Aur kuch mangana hai?" in ag.GENIE_SYSTEM_PROMPT
-    assert "Budget range kya rakhen?" in ag.GENIE_SYSTEM_PROMPT
+    assert "Kharcha kitna rakhen?" in ag.GENIE_SYSTEM_PROMPT
     assert "NEVER infer or auto-set budget" in ag.GENIE_SYSTEM_PROMPT
     assert "items, quantities, total, delivery address, name, mobile, and payment method" in ag.GENIE_SYSTEM_PROMPT
     ag.clear_session_gates()
@@ -6259,6 +6269,8 @@ async def test_phase51_no_assumed_payment_and_parallel_preview_lock():
         "budget_decided": True,
         "budget_no_limit": False,
         "payment_method": None,
+        "details_readback_sent": True,
+        "details_confirmed": True,
     }
     captured_args: list[dict] = []
 
@@ -6317,6 +6329,177 @@ async def test_phase51_no_assumed_payment_and_parallel_preview_lock():
     parsed = [json.loads(res_a), json.loads(res_b)]
     statuses = {p.get("status") or p.get("error") for p in parsed}
     assert statuses == {"RECONFIRM_REQUIRED", "HIGH_VALUE_WAIT_FOR_USER"}
+
+
+@pytest.mark.asyncio
+async def test_phase53_mobile_digits_details_gate_restaurant_first_and_budget_speech():
+    import json
+
+    from app.services import agent_service as ag
+
+    # 1. Robust mobile digit normalization & speech (plain, Indian comma grouping, +91 spaced, partly-in-words)
+    assert ag.normalize_mobiles_plain_digits("Call 72,33,45,67,89 now") == "Call 7233456789 now"
+    assert ag.normalize_mobiles_plain_digits("Call +91 72 33 45 67 89") == "Call +91 7233456789"
+    assert ag.normalize_mobiles_plain_digits("Mobile: seventy two 33 45 67 89") == "Mobile: 7233456789"
+    assert ag.normalize_mobiles_plain_digits("Total ₹476") == "Total ₹476"
+
+    for sample in (
+        "7233456789",
+        "72,33,45,67,89",
+        "7,23,34,56,789",
+        "72334-56789",
+        "seventy two 33 45 67 89",
+    ):
+        spoken = ag._clean_for_speech(f"Mobile {sample}, bill ₹476.")
+        assert "seven two three three four, five six seven eight nine" in spoken, f"Failed for {sample}: {spoken}"
+        assert "four hundred seventy six" in spoken
+        assert "lakh" not in spoken.lower()
+        assert "crore" not in spoken.lower()
+
+    spoken_cc = ag._clean_for_speech("Mobile +91 72 334 56789, bill ₹476.")
+    assert "plus nine one, seven two three three four, five six seven eight nine" in spoken_cc
+    assert "four hundred seventy six" in spoken_cc
+
+    # 2. Details confirmation gate (DETAILS_NOT_CONFIRMED -> readback -> explicit yes -> reset on edit)
+    user = SimpleNamespace(
+        id=953,
+        name="Priya Verma",
+        email="p53@test.local",
+        city="Mumbai",
+        diet="veg",
+        allergens=[],
+        budget=1000,
+        address="101 Sea View, Bandra West, Mumbai",
+        mobile="7233456789",
+    )
+    gate = {
+        "city_confirmed": True,
+        "budget_decided": True,
+        "budget_no_limit": False,
+        "payment_method": "upi",
+        "details_readback_sent": False,
+        "details_confirmed": False,
+        "chosen_restaurant_id": None,
+    }
+    mcp_calls = {"preview": 0, "menu": 0}
+
+    class _FakeMCP53:
+        async def call_tool(self, name, args):
+            if name == "preview_order":
+                mcp_calls["preview"] += 1
+                return _FakeCallResult(
+                    {
+                        "status": "READY",
+                        "confirmation_id": "conf-53",
+                        "total": 476,
+                        "eta_minutes": 25,
+                        "address_missing": False,
+                        "mobile_missing": False,
+                        "requires_high_value_confirmation": False,
+                    }
+                )
+            if name == "get_menu":
+                mcp_calls["menu"] += 1
+                return _FakeCallResult([{"id": "D1", "name": "Masala Dosa", "price": 180}])
+            raise AssertionError(f"Unexpected tool {name}")
+
+    preview_tool = ag._make_mcp_tool(
+        _FakeMCP53(),
+        "preview_order",
+        "Preview.",
+        {"type": "object", "properties": {"payment_method": {"type": "string"}}},
+        [],
+        [],
+        user=user,
+        turn_cache={},
+        session_gate=gate,
+    )
+    # Saying "yes" BEFORE read-back must NOT confirm details
+    assert ag.record_details_confirmation(gate, "yes, go ahead") is False
+    r_blocked = json.loads(await preview_tool.ainvoke({}))
+    assert r_blocked["error"] == "DETAILS_NOT_CONFIRMED"
+    assert mcp_calls["preview"] == 0
+
+    # Read-back containing name + mobile + address sets details_readback_sent
+    assert ag.mark_details_readback_if_present(
+        gate, user, "Name: Priya Verma, Mobile: 72,33,45,67,89, Address: 101 Sea View, Bandra West, Mumbai. Sahi hai?"
+    ) is True
+    assert gate["details_readback_sent"] is True
+    assert gate["details_confirmed"] is False
+
+    # Negation/correction must NOT confirm details
+    assert ag.record_details_confirmation(gate, "no, wrong mobile") is False
+    assert gate["details_confirmed"] is False
+
+    # Explicit yes after read-back unlocks preview
+    assert ag.record_details_confirmation(gate, "yes, correct") is True
+    assert gate["details_confirmed"] is True
+    r_ok = json.loads(await preview_tool.ainvoke({}))
+    assert r_ok["confirmation_id"] == "conf-53"
+    assert mcp_calls["preview"] == 1
+
+    # Editing contact details resets details_confirmed -> must read back again
+    class _SaveDB:
+        async def commit(self):
+            pass
+
+        async def refresh(self, obj):
+            pass
+
+    save_tool = ag._make_save_contact_tool(_SaveDB(), user, [], [], session_gate=gate)
+    await save_tool.ainvoke({"address": "202 Marine Drive, Mumbai"})
+    assert gate["details_confirmed"] is False
+    assert gate["details_readback_sent"] is False
+    r_reblocked = json.loads(await preview_tool.ainvoke({}))
+    assert r_reblocked["error"] == "DETAILS_NOT_CONFIRMED"
+    assert mcp_calls["preview"] == 1
+
+    # 3. Restaurant-first gate blocks mood/cuisine search_dishes until restaurant chosen,
+    # allows specific dish mention ("pav bhaji"), and opens after get_menu.
+    class _EmptyDishDB:
+        async def execute(self, stmt):
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []), all=lambda: [])
+
+    dishes_mood = ag._make_search_dishes_tool(
+        _EmptyDishDB(), user, [], [], session_gate=gate, user_message="show me something spicy"
+    )
+    r_rf = json.loads(await dishes_mood.ainvoke({"query": "spicy"}))
+    assert r_rf["error"] == "RESTAURANT_FIRST_REQUIRED"
+
+    dishes_specific = ag._make_search_dishes_tool(
+        _EmptyDishDB(), user, [], [], session_gate=gate, user_message="I want pav bhaji"
+    )
+    r_sp = json.loads(await dishes_specific.ainvoke({"query": "pav bhaji"}))
+    assert not (isinstance(r_sp, dict) and r_sp.get("error") == "RESTAURANT_FIRST_REQUIRED")
+
+    menu_tool = ag._make_mcp_tool(
+        _FakeMCP53(),
+        "get_menu",
+        "Menu.",
+        {"type": "object", "properties": {"restaurant_id": {"type": "string"}}},
+        [],
+        [],
+        user=user,
+        turn_cache={},
+        session_gate=gate,
+    )
+    await menu_tool.ainvoke({"restaurant_id": "R010"})
+    assert gate["chosen_restaurant_id"] == "R010"
+    r_after_menu = json.loads(await dishes_mood.ainvoke({"query": "spicy"}))
+    assert not (isinstance(r_after_menu, dict) and r_after_menu.get("error") == "RESTAURANT_FIRST_REQUIRED")
+
+    # 4. Budget spoken wording: NEVER speaks "budget", uses Kharcha phrasing
+    budget_spoken = ag._clean_for_speech("Budget range kya rakhen? ₹300, ₹500, ₹1,000, ya no limit?")
+    assert "budget" not in budget_spoken.lower()
+    assert "kharcha kitna rakhen?" in budget_spoken.lower()
+    assert "three hundred" in budget_spoken.lower()
+    assert "one thousand" in budget_spoken.lower()
+    budget_en = ag._clean_for_speech("What's your budget for this meal? Around ₹300, ₹500, or ₹1,000?")
+    assert "budget" not in budget_en.lower()
+    assert "kharcha kitna rakhen?" in budget_en.lower()
+    budget_other = ag._clean_for_speech("Your bill exceeds your budget of ₹500.")
+    assert "budget" not in budget_other.lower()
+    assert "kharcha" in budget_other.lower()
 
 
 

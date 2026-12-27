@@ -4,17 +4,22 @@ import { transliterateToRoman } from "../utils/transliterate.js";
 import {
   DEFAULT_RECOGNITION_LANG,
   DEFAULT_UTTERANCE_LANG,
+  SPOKEN_BUDGET_PROMPT,
   isAllowedVoiceLang,
+  normalizeMobilesPlainDigits,
   resolveRecognitionLang,
   resolveSpeechTarget,
   selectBestFemaleVoice,
+  shouldAutoStartMic,
 } from "../utils/voiceSelect.js";
 
 const MAX_RECORD_MS = 15000;
 const SILENCE_THRESHOLD = 0.02;
 const SILENCE_STOP_MS = 1600;
+const AUTO_MIC_COUNTDOWN_SECONDS = 5;
 
 const VOICE_PREF_KEY = "twiggy_voice_enabled";
+const HANDS_FREE_PREF_KEY = "twiggy_hands_free_enabled";
 
 // Session-scoped voice lock — NEVER changes once locked.
 let _lockedVoice = null;
@@ -142,10 +147,12 @@ export function convertHindiAmountsToEnglish(raw) {
   return s;
 }
 
-const MOBILE_SPOKEN_RE = /(?<!\d)(?:(\+?91)[\s-]?)?([6-9](?:[\s-]?\d){9})(?!\d)/g;
+const MOBILE_SPOKEN_RE = /(?<![₹\d])(?<!Rs\s)(?<!Rs\.\s)(?:(\+?91)[\s,\-]?)?([6-9](?:[\s,\-]?\d){9})(?!\d)/g;
 const ORDER_CODE_SPOKEN_RE = /\b(TG|GRP)[\s-]([A-Z0-9]{4,8})\b/g;
 const ORDER_ID_SPOKEN_RE = /\border(?:\s+id)?\s*#?(\d{1,6})\b/gi;
 const PIN_CODE_SPOKEN_RE = /(?<![₹\d])(?<!Rs\s)(?<!Rs\.\s)\b([1-9]\d{5})\b/gi;
+const BUDGET_QUESTION_SPOKEN_RE =
+  /(?:what'?s\s+your\s+budget(?:\s+for\s+this\s+meal)?[^.?!]*\?|budget\s+range\s+kya\s+rakhen[^.?!]*\?|budget\s+kitna\s+rakhen[^.?!]*\?)/gi;
 
 function digitsToWords(digits) {
   return Array.from(String(digits || ""))
@@ -161,7 +168,7 @@ function codeToSpokenChars(code) {
 }
 
 export function convertIdsAndPhonesToSpokenDigits(raw) {
-  let s = String(raw || "");
+  let s = normalizeMobilesPlainDigits(String(raw || ""));
   s = s.replace(MOBILE_SPOKEN_RE, (_, cc, num) => {
     const digits = String(num).replace(/\D+/g, "");
     if (digits.length !== 10) return _;
@@ -178,7 +185,8 @@ export function convertIdsAndPhonesToSpokenDigits(raw) {
 }
 
 export function cleanTextForSpeech(raw) {
-  let text = convertIdsAndPhonesToSpokenDigits(String(raw || ""));
+  let text = String(raw || "").replace(BUDGET_QUESTION_SPOKEN_RE, SPOKEN_BUDGET_PROMPT);
+  text = convertIdsAndPhonesToSpokenDigits(text);
   text = convertHindiAmountsToEnglish(text);
   text = transliterateToRoman(text);
   // Run once more in case transliteration produced any Roman Hindi words (e.g. "sau", "hazaar").
@@ -186,6 +194,7 @@ export function cleanTextForSpeech(raw) {
   text = text.replace(/₹\s*(\d+(?:,\d+)*(?:\.\d+)?)/g, (_, n) => numberToEnglishWords(n));
   text = text.replace(/\bRs\.?\s*(\d+(?:,\d+)*(?:\.\d+)?)/gi, (_, n) => numberToEnglishWords(n));
   text = text.replace(/\b(?:rupees?|rupaye|rupaya|rupaiya|inr)\b/gi, "");
+  text = text.replace(/\bbudget\b/gi, "kharcha");
   text = text.replace(/\b(\d+(?:,\d+)*(?:\.\d+)?)\s*km\b/gi, (_, n) => `${numberToEnglishWords(n)} kilometre`);
   text = text.replace(/\b(\d+)\s*(?:mins?|minutes?)\b/gi, (_, n) => `${numberToEnglishWords(n)} minute`);
   text = text.replace(/\b\d+(?:,\d+)*(?:\.\d+)?\b/g, (n) => numberToEnglishWords(n));
@@ -292,6 +301,15 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
       return false;
     }
   });
+  const [handsFreeEnabled, setHandsFreeEnabled] = useState(() => {
+    try {
+      const saved = localStorage.getItem(HANDS_FREE_PREF_KEY);
+      return saved === null ? true : saved === "true";
+    } catch {
+      return true;
+    }
+  });
+  const [autoMicCountdown, setAutoMicCountdown] = useState(null);
   const [listening, setListening] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [speaking, setSpeaking] = useState(false);
@@ -306,6 +324,12 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
   const audioCtxRef = useRef(null);
   const silenceRafRef = useRef(null);
   const maxTimerRef = useRef(null);
+  const autoMicTimerRef = useRef(null);
+  const handsFreePausedRef = useRef(false);
+  const handsFreeEnabledRef = useRef(handsFreeEnabled);
+  const voiceEnabledRef = useRef(voiceEnabled);
+  const listeningRef = useRef(listening);
+  const processingRef = useRef(processing);
   const tokenRef = useRef(token);
   const preferLatnRef = useRef(true);
   const activeUtteranceRef = useRef(null);
@@ -313,6 +337,10 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
   const finalCallbackRef = useRef(onFinalTranscript);
   const interimCallbackRef = useRef(onInterimTranscript);
 
+  handsFreeEnabledRef.current = handsFreeEnabled;
+  voiceEnabledRef.current = voiceEnabled;
+  listeningRef.current = listening;
+  processingRef.current = processing;
   tokenRef.current = token;
   finalCallbackRef.current = onFinalTranscript;
   interimCallbackRef.current = onInterimTranscript;
@@ -358,7 +386,39 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
     }
   }, [voiceEnabled]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(HANDS_FREE_PREF_KEY, String(handsFreeEnabled));
+    } catch {
+      // ignore storage errors
+    }
+  }, [handsFreeEnabled]);
+
+  const cancelAutoMic = useCallback(() => {
+    if (autoMicTimerRef.current !== null) {
+      clearInterval(autoMicTimerRef.current);
+      autoMicTimerRef.current = null;
+    }
+    setAutoMicCountdown(null);
+  }, []);
+
+  const pauseHandsFreeThisTurn = useCallback(() => {
+    handsFreePausedRef.current = true;
+    cancelAutoMic();
+  }, [cancelAutoMic]);
+
+  const toggleHandsFreeEnabled = useCallback(() => {
+    setHandsFreeEnabled((prev) => {
+      const next = !prev;
+      if (!next) {
+        cancelAutoMic();
+      }
+      return next;
+    });
+  }, [cancelAutoMic]);
+
   const stopSpeaking = useCallback(() => {
+    cancelAutoMic();
     if (pendingSpeakTimerRef.current !== null) {
       clearTimeout(pendingSpeakTimerRef.current);
       pendingSpeakTimerRef.current = null;
@@ -375,7 +435,7 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
       }
     }
     setSpeaking(false);
-  }, [synthesisSupported]);
+  }, [synthesisSupported, cancelAutoMic]);
 
   const cleanupMediaCapture = useCallback(() => {
     if (silenceRafRef.current !== null) {
@@ -483,9 +543,52 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
     });
   }, [synthesisSupported]);
 
+  const startListeningRef = useRef(null);
+
+  const scheduleAutoMicCountdown = useCallback(() => {
+    cancelAutoMic();
+    if (
+      !voiceEnabledRef.current ||
+      !handsFreeEnabledRef.current ||
+      handsFreePausedRef.current ||
+      listeningRef.current ||
+      processingRef.current ||
+      !recognitionSupported
+    ) {
+      handsFreePausedRef.current = false;
+      return;
+    }
+    let remaining = AUTO_MIC_COUNTDOWN_SECONDS;
+    setAutoMicCountdown(remaining);
+    autoMicTimerRef.current = setInterval(() => {
+      remaining -= 1;
+      if (
+        !voiceEnabledRef.current ||
+        !handsFreeEnabledRef.current ||
+        handsFreePausedRef.current
+      ) {
+        cancelAutoMic();
+        return;
+      }
+      if (remaining <= 0) {
+        cancelAutoMic();
+        if (
+          !listeningRef.current &&
+          !processingRef.current &&
+          !(typeof window !== "undefined" && window.speechSynthesis?.speaking) &&
+          startListeningRef.current
+        ) {
+          startListeningRef.current({ fromAutoMic: true });
+        }
+        return;
+      }
+      setAutoMicCountdown(remaining);
+    }, 1000);
+  }, [cancelAutoMic, recognitionSupported]);
+
   // Single central speak() function — ALWAYS uses the locked voice.
   const speak = useCallback(
-    async (rawText) => {
+    async (rawText, { allowAutoMic = false, replyText = "" } = {}) => {
       if (!voiceEnabled) {
         console.debug("[Twiggy Voice] Voice toggle is off — skipping speech.");
         return;
@@ -534,13 +637,21 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
         // Retain reference so Chrome does not GC the utterance before onend/onerror.
         activeUtteranceRef.current = utterance;
 
-        utterance.onstart = () => setSpeaking(true);
+        utterance.onstart = () => {
+          cancelAutoMic();
+          setSpeaking(true);
+        };
         utterance.onend = () => {
           if (activeUtteranceRef.current === utterance) {
             activeUtteranceRef.current = null;
           }
           console.debug("[Twiggy Voice] Speech ended.");
           setSpeaking(false);
+          if (allowAutoMic && shouldAutoStartMic(replyText || rawText)) {
+            scheduleAutoMicCountdown();
+          } else {
+            handsFreePausedRef.current = false;
+          }
         };
         utterance.onerror = (event) => {
           if (activeUtteranceRef.current === utterance) {
@@ -566,7 +677,14 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
         runUtterance();
       }
     },
-    [voiceEnabled, synthesisSupported, stopSpeaking, waitForLockedVoice]
+    [
+      voiceEnabled,
+      synthesisSupported,
+      stopSpeaking,
+      waitForLockedVoice,
+      cancelAutoMic,
+      scheduleAutoMicCountdown,
+    ]
   );
 
   const startRecognitionWithLang = useCallback(
@@ -797,8 +915,12 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
     }
   }, [cleanupMediaCapture, webSpeechSupported, startRecognitionWithLang]);
 
-  const startListening = useCallback(() => {
+  const startListening = useCallback(({ fromAutoMic = false } = {}) => {
     setVoiceError("");
+    cancelAutoMic();
+    if (!fromAutoMic) {
+      handsFreePausedRef.current = true;
+    }
     if (processing) return;
     if (!recognitionSupported) {
       setVoiceError("Voice input is supported in Chrome.");
@@ -809,36 +931,41 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
     if (mediaRecorderSupported && tokenRef.current) {
       startGroqRecording();
     } else {
-      startRecognitionWithLang("hi-IN");
+      startRecognitionWithLang(DEFAULT_RECOGNITION_LANG);
     }
   }, [
     processing,
     recognitionSupported,
     mediaRecorderSupported,
+    cancelAutoMic,
     stopSpeaking,
     startGroqRecording,
     startRecognitionWithLang,
   ]);
+  startListeningRef.current = startListening;
 
   const toggleListening = useCallback(() => {
     if (listening) {
       stopListening();
     } else {
-      startListening();
+      startListening({ fromAutoMic: false });
     }
   }, [listening, startListening, stopListening]);
 
   useEffect(() => {
     return () => {
+      cancelAutoMic();
       stopListening();
       stopSpeaking();
     };
-  }, [stopListening, stopSpeaking]);
+  }, [cancelAutoMic, stopListening, stopSpeaking]);
 
   return {
     recognitionSupported,
     synthesisSupported,
     voiceEnabled,
+    handsFreeEnabled,
+    autoMicCountdown,
     listening,
     processing,
     speaking,
@@ -846,6 +973,9 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
     activeVoiceLabel,
     setVoiceError,
     toggleVoiceEnabled,
+    toggleHandsFreeEnabled,
+    cancelAutoMic,
+    pauseHandsFreeThisTurn,
     startListening,
     stopListening,
     toggleListening,
