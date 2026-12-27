@@ -115,8 +115,10 @@ export function resolveRecognitionLang(langCode) {
     : DEFAULT_RECOGNITION_LANG;
 }
 
-export const SPOKEN_BUDGET_PROMPT =
-  "Kharcha kitna rakhen? three hundred, five hundred, one thousand, ya no limit?";
+export const SPOKEN_BUDGET_PROMPT_EN =
+  "What is your budget? You can choose three hundred, five hundred, one thousand, or no limit.";
+export const SPOKEN_BUDGET_PROMPT_HI =
+  "Aapka budget kitna rakhen? three hundred, five hundred, one thousand, ya no limit?";
 
 const ENGLISH_DIGIT_WORDS = {
   zero: "0",

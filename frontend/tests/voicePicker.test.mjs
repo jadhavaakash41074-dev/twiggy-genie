@@ -4,6 +4,8 @@ import test from "node:test";
 import {
   DEFAULT_RECOGNITION_LANG,
   DEFAULT_UTTERANCE_LANG,
+  SPOKEN_BUDGET_PROMPT_EN,
+  SPOKEN_BUDGET_PROMPT_HI,
   isAllowedVoiceLang,
   normalizeMobilesPlainDigits,
   resolveRecognitionLang,
@@ -119,4 +121,14 @@ test("shouldAutoStartMic only triggers when reply expects input, never after fin
     shouldAutoStartMic("Anything else?", { isFinalOrderNotice: true }),
     false
   );
+});
+
+test("spoken budget prompts use budget word, never kharcha, matching user language", () => {
+  assert.match(SPOKEN_BUDGET_PROMPT_EN, /budget/i);
+  assert.doesNotMatch(SPOKEN_BUDGET_PROMPT_EN, /kharcha/i);
+  assert.doesNotMatch(SPOKEN_BUDGET_PROMPT_EN, /rupee|aapka|rakhen/i);
+
+  assert.match(SPOKEN_BUDGET_PROMPT_HI, /budget/i);
+  assert.doesNotMatch(SPOKEN_BUDGET_PROMPT_HI, /kharcha/i);
+  assert.doesNotMatch(SPOKEN_BUDGET_PROMPT_HI, /rupee/i);
 });

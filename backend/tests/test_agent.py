@@ -1456,7 +1456,7 @@ async def test_search_restaurants_location_fields_in_service_and_sse():
 def test_system_prompt_has_budget_asking_and_restaurant_first_rules():
     from app.services.agent_service import GENIE_SYSTEM_PROMPT
 
-    assert "What's your budget for this meal? Around ₹300, ₹500, or ₹1,000?" in GENIE_SYSTEM_PROMPT
+    assert "What is your budget? You can choose three hundred, five hundred, one thousand, or no limit." in GENIE_SYSTEM_PROMPT
     assert "Default to clear, natural, professional English" in GENIE_SYSTEM_PROMPT
     assert "Hinglish" in GENIE_SYSTEM_PROMPT
     assert "NEVER use Devanagari script" in GENIE_SYSTEM_PROMPT
@@ -5619,7 +5619,7 @@ async def test_phase42_session_gates_city_budget_payment_and_spoken_words():
 
     # 6. Prompt gates present
     assert "Aur kuch mangana hai?" in ag.GENIE_SYSTEM_PROMPT
-    assert "Kharcha kitna rakhen?" in ag.GENIE_SYSTEM_PROMPT
+    assert "Aapka budget kitna rakhen?" in ag.GENIE_SYSTEM_PROMPT
     assert "NEVER infer or auto-set budget" in ag.GENIE_SYSTEM_PROMPT
     assert "items, quantities, total, delivery address, name, mobile, and payment method" in ag.GENIE_SYSTEM_PROMPT
     ag.clear_session_gates()
@@ -6488,18 +6488,25 @@ async def test_phase53_mobile_digits_details_gate_restaurant_first_and_budget_sp
     r_after_menu = json.loads(await dishes_mood.ainvoke({"query": "spicy"}))
     assert not (isinstance(r_after_menu, dict) and r_after_menu.get("error") == "RESTAURANT_FIRST_REQUIRED")
 
-    # 4. Budget spoken wording: NEVER speaks "budget", uses Kharcha phrasing
-    budget_spoken = ag._clean_for_speech("Budget range kya rakhen? ₹300, ₹500, ₹1,000, ya no limit?")
-    assert "budget" not in budget_spoken.lower()
-    assert "kharcha kitna rakhen?" in budget_spoken.lower()
+    # 4. Budget spoken wording: ALWAYS uses "budget", NEVER "kharcha", matches user language
+    budget_spoken = ag._clean_for_speech("Aapka budget kitna rakhen? ₹300, ₹500, ₹1,000, ya no limit?")
+    assert "kharcha" not in budget_spoken.lower()
+    assert "budget" in budget_spoken.lower()
+    assert "aapka budget kitna rakhen?" in budget_spoken.lower()
     assert "three hundred" in budget_spoken.lower()
     assert "one thousand" in budget_spoken.lower()
-    budget_en = ag._clean_for_speech("What's your budget for this meal? Around ₹300, ₹500, or ₹1,000?")
-    assert "budget" not in budget_en.lower()
-    assert "kharcha kitna rakhen?" in budget_en.lower()
+    assert "rupee" not in budget_spoken.lower()
+
+    budget_en = ag._clean_for_speech("What is your budget? Around ₹300, ₹500, or ₹1,000?")
+    assert "kharcha" not in budget_en.lower()
+    assert "what is your budget? you can choose three hundred, five hundred, one thousand, or no limit." in budget_en.lower()
+    assert "rupee" not in budget_en.lower()
+    assert "aapka" not in budget_en.lower()
+    assert "rakhen" not in budget_en.lower()
+
     budget_other = ag._clean_for_speech("Your bill exceeds your budget of ₹500.")
-    assert "budget" not in budget_other.lower()
-    assert "kharcha" in budget_other.lower()
+    assert "kharcha" not in budget_other.lower()
+    assert "budget" in budget_other.lower()
 
 
 

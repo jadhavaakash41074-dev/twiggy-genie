@@ -4,7 +4,8 @@ import { transliterateToRoman } from "../utils/transliterate.js";
 import {
   DEFAULT_RECOGNITION_LANG,
   DEFAULT_UTTERANCE_LANG,
-  SPOKEN_BUDGET_PROMPT,
+  SPOKEN_BUDGET_PROMPT_EN,
+  SPOKEN_BUDGET_PROMPT_HI,
   isAllowedVoiceLang,
   normalizeMobilesPlainDigits,
   resolveRecognitionLang,
@@ -151,8 +152,10 @@ const MOBILE_SPOKEN_RE = /(?<![₹\d])(?<!Rs\s)(?<!Rs\.\s)(?:(\+?91)[\s,\-]?)?([
 const ORDER_CODE_SPOKEN_RE = /\b(TG|GRP)[\s-]([A-Z0-9]{4,8})\b/g;
 const ORDER_ID_SPOKEN_RE = /\border(?:\s+id)?\s*#?(\d{1,6})\b/gi;
 const PIN_CODE_SPOKEN_RE = /(?<![₹\d])(?<!Rs\s)(?<!Rs\.\s)\b([1-9]\d{5})\b/gi;
-const BUDGET_QUESTION_SPOKEN_RE =
-  /(?:what'?s\s+your\s+budget(?:\s+for\s+this\s+meal)?[^.?!]*\?|budget\s+range\s+kya\s+rakhen[^.?!]*\?|budget\s+kitna\s+rakhen[^.?!]*\?)/gi;
+const BUDGET_QUESTION_EN_RE =
+  /(?:what(?:'s|\s+is)\s+your\s+budget(?:\s+for\s+this\s+meal)?[^.?!]*\?(?:\s*\(or\s+no\s+limit\))?)/gi;
+const BUDGET_QUESTION_HI_RE =
+  /(?:(?:aapka\s+)?budget\s+(?:range\s+)?(?:kya|kitna)\s+rakhen[^.?!]*\?)/gi;
 
 function digitsToWords(digits) {
   return Array.from(String(digits || ""))
@@ -185,7 +188,9 @@ export function convertIdsAndPhonesToSpokenDigits(raw) {
 }
 
 export function cleanTextForSpeech(raw) {
-  let text = String(raw || "").replace(BUDGET_QUESTION_SPOKEN_RE, SPOKEN_BUDGET_PROMPT);
+  let text = String(raw || "")
+    .replace(BUDGET_QUESTION_HI_RE, SPOKEN_BUDGET_PROMPT_HI)
+    .replace(BUDGET_QUESTION_EN_RE, SPOKEN_BUDGET_PROMPT_EN);
   text = convertIdsAndPhonesToSpokenDigits(text);
   text = convertHindiAmountsToEnglish(text);
   text = transliterateToRoman(text);
@@ -194,7 +199,6 @@ export function cleanTextForSpeech(raw) {
   text = text.replace(/₹\s*(\d+(?:,\d+)*(?:\.\d+)?)/g, (_, n) => numberToEnglishWords(n));
   text = text.replace(/\bRs\.?\s*(\d+(?:,\d+)*(?:\.\d+)?)/gi, (_, n) => numberToEnglishWords(n));
   text = text.replace(/\b(?:rupees?|rupaye|rupaya|rupaiya|inr)\b/gi, "");
-  text = text.replace(/\bbudget\b/gi, "kharcha");
   text = text.replace(/\b(\d+(?:,\d+)*(?:\.\d+)?)\s*km\b/gi, (_, n) => `${numberToEnglishWords(n)} kilometre`);
   text = text.replace(/\b(\d+)\s*(?:mins?|minutes?)\b/gi, (_, n) => `${numberToEnglishWords(n)} minute`);
   text = text.replace(/\b\d+(?:,\d+)*(?:\.\d+)?\b/g, (n) => numberToEnglishWords(n));

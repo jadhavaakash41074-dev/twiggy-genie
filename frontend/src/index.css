@@ -3025,3 +3025,191 @@ textarea {
 .auto-mic-countdown:hover {
   background: #fae3c6;
 }
+
+/* ---------- Phase 54: Mobile responsive polish (360px - 680px, desktop unchanged) ---------- */
+@media (max-width: 680px) {
+  html,
+  body,
+  #root {
+    max-width: 100%;
+    overflow-x: hidden;
+  }
+
+  .app-shell {
+    height: 100dvh;
+    min-height: 100dvh;
+    max-width: 100%;
+    overflow-x: hidden;
+  }
+
+  .app-header {
+    padding: 8px 10px;
+    gap: 8px;
+    max-width: 100%;
+  }
+
+  .header-brand {
+    min-width: 0;
+    flex-shrink: 1;
+  }
+
+  .brand-name {
+    font-size: 1.05rem;
+  }
+
+  .profile-chips {
+    width: 100%;
+    gap: 4px;
+  }
+
+  .profile-chip {
+    font-size: 11px;
+    padding: 4px 8px;
+    max-width: 100%;
+  }
+
+  .header-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .header-actions .icon-btn {
+    flex: 1 1 auto;
+    justify-content: center;
+    min-height: 40px;
+    padding: 6px 8px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .mobile-cart-toggle,
+  .mobile-backdrop,
+  .mobile-backdrop.open {
+    display: none !important;
+  }
+
+  .workspace {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 8px 8px calc(12px + env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .chat-panel {
+    flex: 0 0 auto;
+    min-height: 62dvh;
+    max-height: 80dvh;
+    width: 100%;
+    max-width: 100%;
+    border-radius: 16px;
+  }
+
+  .cart-panel,
+  .cart-panel.open {
+    position: static !important;
+    transform: none !important;
+    width: 100% !important;
+    max-width: 100%;
+    padding: 12px;
+    box-shadow: var(--shadow-sm);
+    border-radius: 16px;
+    overflow-y: visible;
+    flex: 0 0 auto;
+  }
+
+  .sticky-cart-bar {
+    display: none !important;
+  }
+
+  .cards-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .food-card,
+  .bill-card,
+  .tracking-card,
+  .group-panel,
+  .order-history-list {
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .food-card-top {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .bill-actions,
+  .group-actions,
+  .tracking-actions,
+  .food-card-actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .bill-actions button,
+  .group-actions button,
+  .tracking-actions button,
+  .food-card-actions button {
+    width: 100%;
+    min-height: 44px;
+  }
+
+  .composer {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom, 0px));
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+
+  .composer input {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 44px;
+    font-size: 16px;
+    padding: 8px 10px;
+  }
+
+  .mic-btn {
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .send-btn {
+    flex: 0 0 auto;
+    min-width: 56px;
+    min-height: 44px;
+    padding: 0 12px;
+  }
+
+  .auto-mic-countdown {
+    width: calc(100% - 16px);
+    max-width: calc(100% - 16px);
+    margin: 0 8px 8px;
+    min-height: 44px;
+    box-sizing: border-box;
+  }
+
+  .toast,
+  .toast-stack {
+    max-width: calc(100vw - 16px);
+    left: 8px;
+    right: 8px;
+    box-sizing: border-box;
+    word-break: break-word;
+  }
+}

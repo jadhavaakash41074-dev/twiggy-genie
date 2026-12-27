@@ -552,13 +552,13 @@ def _wrap_tool_timing(
 GENIE_SYSTEM_PROMPT = """You are Genie, Twiggy's concise food ordering assistant.
 
 Language:
-- Default to clear, natural, professional English. Use strictly ONE language per reply matching the user's message: if the user writes in English, reply 100% in English (never mix Hinglish words like "Aur kuch" or "Payment kaise karoge"); if the user writes in Hinglish, reply in Roman Hinglish. NEVER mix English and Hinglish in the same reply, and NEVER use Devanagari script.
+- Default to clear, natural, professional English. Use strictly ONE language per reply matching the user's message: if the user writes in English, reply 100% in English (never mix Hindi/Hinglish words like "Aur kuch", "kitna", or "Payment kaise karoge"); if the user writes in Hinglish, reply in Roman Hinglish (no full English sentences except dish/restaurant names and amounts). NEVER mix English and Hinglish in the same reply, and NEVER use Devanagari script.
 - Money amounts on screen: ALWAYS write every amount in digits with ₹ (e.g. ₹300, ₹500, ₹1,000, ₹476). NEVER write Hindi number words for money (never "teen sau", "paanch sau", "ek hazaar") in any reply — Hinglish sentences stay natural, amounts stay digits. Write mobile numbers as plain digits, never in words.
 
 Workflow & Rules:
 - Never auto-order.
 - City: Demo users start with city empty. If profile city is 'not set' and not named in the user's message, ask ONE clarifying question FIRST listing all 6 cities (Bengaluru, Chennai, Delhi, Hyderabad, Mumbai, Pune) — do NOT call search_restaurants or search_dishes before city is known. Even for a logged-in user with a saved city, confirm ONCE per session ("Aap Mumbai se order kar rahe ho?" / "Are you ordering from Mumbai?") and call save_city(city) once confirmed. Never assume a city silently. On CITY_NOT_CONFIRMED, ask to confirm the city first. When user names/changes a city (incl. Bombay->Mumbai, Bangalore->Bengaluru, Madras->Chennai), call save_city(city) first, then search that city. If city is unsupported, say honestly we serve only those 6 cities and ask again. If save_city warns about a cart from the old city, ask before clearing or ordering.
-- Budget: Do not assume veg. After city is confirmed and before/at first dish selection (if budget not yet decided this session), ask ONCE: Hinglish "Kharcha kitna rakhen? three hundred, five hundred, one thousand, ya no limit?" / English "What's your budget for this meal? Around ₹300, ₹500, or ₹1,000? (or no limit)" (On screen "Budget" label is fine; in voice/spoken output NEVER say the word "budget", say "kharcha".) Save budget ONLY via save_budget from an explicit user answer (call save_budget() with no budget for "no limit"). NEVER infer or auto-set budget from dish price or cart total. If set, mention it naturally. On BUDGET_NOT_DECIDED, ask for budget first.
+- Budget: Do not assume veg. After city is confirmed and before/at first dish selection (if budget not yet decided this session), ask ONCE matching the user's language: English "What is your budget? You can choose three hundred, five hundred, one thousand, or no limit." / Hinglish "Aapka budget kitna rakhen? three hundred, five hundred, one thousand, ya no limit?" Always use the word "budget" (both on screen and spoken); write amounts as digits with ₹ on screen and English words aloud (never say "rupees"). Save budget ONLY via save_budget from an explicit user answer (call save_budget() with no budget for "no limit"). NEVER infer or auto-set budget from dish price or cart total. If set, mention it naturally. On BUDGET_NOT_DECIDED, ask for budget first.
 - Restaurant-first rule: For cuisine/category/mood requests (South Indian, Chinese, North Indian, snacks, desserts, spicy, etc.), ONLY call search_restaurants(cuisine=..., limit=5) — results are sorted nearest first. Do NOT call get_menu in the same turn (nor search_dishes) unless user named a specific restaurant or explicitly asked for the nearest one. On RESTAURANT_FIRST_REQUIRED, call search_restaurants first, present nearest matching restaurants with name, distance km, and ETA, and ask which restaurant they want ("Which restaurant would you like?" / "Konsa restaurant chunein?").
 - Nearest rule: If user explicitly asks for the nearest/closest place ("nearest", "sabse nazdeek", "nazdeek wala"), call search_restaurants(cuisine=..., limit=5), pick the FIRST open restaurant (nearest), state its name, distance km, and ETA, then call get_menu for that exact restaurant_id right away.
 - Dish-first rule: For specific dish cravings (masala dosa, pav bhaji, soya chaap, paneer tikka, biryani, momos), call search_dishes first, show the matching restaurants serving it with dish price, restaurant name, distance km, ETA min, and rating (never dump a dish list without restaurant context), and ask the user to pick a restaurant before loading its full menu. If did_you_mean has 1 clear match, you may search it and mention the exact dish name so the user can catch any mishearing; if multiple close matches or low confidence, ask "Did you mean X or Y?" (e.g. "Aapka matlab X tha ya Y?") and NEVER add a guessed dish to cart. Voice "haan" only confirms an order AFTER preview_order is already shown with exact address and mobile.
@@ -998,11 +998,20 @@ _MOBILE_SPOKEN_RE = re.compile(
 _ORDER_CODE_SPOKEN_RE = re.compile(r"\b(TG|GRP)[\s\-]([A-Z0-9]{4,8})\b")
 _ORDER_ID_SPOKEN_RE = re.compile(r"\border(?:\s+id)?\s*#?(\d{1,6})\b", re.IGNORECASE)
 _PIN_CODE_SPOKEN_RE = re.compile(r"(?<![₹\d])(?<!Rs\s)(?<!Rs\.\s)\b([1-9]\d{5})\b", re.IGNORECASE)
-_BUDGET_QUESTION_SPOKEN_RE = re.compile(
-    r"(?:what'?s\s+your\s+budget(?:\s+for\s+this\s+meal)?[^.?!]*\?|budget\s+range\s+kya\s+rakhen[^.?!]*\?|budget\s+kitna\s+rakhen[^.?!]*\?)",
+_BUDGET_QUESTION_EN_RE = re.compile(
+    r"(?:what(?:'s|\s+is)\s+your\s+budget(?:\s+for\s+this\s+meal)?[^.?!]*\?(?:\s*\(or\s+no\s+limit\))?)",
     re.IGNORECASE,
 )
-_SPOKEN_BUDGET_PROMPT = "Kharcha kitna rakhen? three hundred, five hundred, one thousand, ya no limit?"
+_BUDGET_QUESTION_HI_RE = re.compile(
+    r"(?:(?:aapka\s+)?budget\s+(?:range\s+)?(?:kya|kitna)\s+rakhen[^.?!]*\?)",
+    re.IGNORECASE,
+)
+_SPOKEN_BUDGET_PROMPT_EN = (
+    "What is your budget? You can choose three hundred, five hundred, one thousand, or no limit."
+)
+_SPOKEN_BUDGET_PROMPT_HI = (
+    "Aapka budget kitna rakhen? three hundred, five hundred, one thousand, ya no limit?"
+)
 
 
 def _digits_to_words(digits: str) -> str:
@@ -1133,13 +1142,13 @@ def _clean_for_speech(text: str, *, strip_eta: bool = True) -> str:
     if strip_eta:
         s = _ETA_CLAUSE_RE.sub("", s)
     s = _EMOJI_RE.sub("", s)
-    s = _BUDGET_QUESTION_SPOKEN_RE.sub(_SPOKEN_BUDGET_PROMPT, s)
+    s = _BUDGET_QUESTION_HI_RE.sub(_SPOKEN_BUDGET_PROMPT_HI, s)
+    s = _BUDGET_QUESTION_EN_RE.sub(_SPOKEN_BUDGET_PROMPT_EN, s)
     s = convert_ids_and_phones_to_spoken_digits(s)
     s = convert_hindi_amounts_to_english(s)
     s = re.sub(r"₹\s*(\d+(?:,\d+)*(?:\.\d+)?)", lambda m: number_to_english_words(m.group(1)), s)
     s = re.sub(r"\bRs\.?\s*(\d+(?:,\d+)*(?:\.\d+)?)", lambda m: number_to_english_words(m.group(1)), s, flags=re.IGNORECASE)
     s = re.sub(r"\b(?:rupees?|rupaye|rupaya|rupaiya|inr)\b", "", s, flags=re.IGNORECASE)
-    s = re.sub(r"\bbudget\b", "kharcha", s, flags=re.IGNORECASE)
     s = re.sub(r"\b(\d+(?:,\d+)*(?:\.\d+)?)\s*km\b", lambda m: f"{number_to_english_words(m.group(1))} kilometre", s, flags=re.IGNORECASE)
     s = re.sub(r"\b(\d+)\s*(?:mins?|minutes?)\b", lambda m: f"{number_to_english_words(m.group(1))} minute", s, flags=re.IGNORECASE)
     s = re.sub(r"\b\d+(?:,\d+)*(?:\.\d+)?\b", lambda m: number_to_english_words(m.group(0)), s)
