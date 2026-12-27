@@ -254,6 +254,53 @@ def mark_details_readback_if_present(
     return True
 
 
+_NO_HURRY_RE = re.compile(
+    r"\b(?:no\s+hurry|no\s+rush|not\s+in\s+a\s+hurry|koi\s+jaldi\s+nahi|jaldi\s+nahi|any\s*time|no\s+time\s+limit|remove\s+(?:eta|time)\s+limit|clear\s+(?:eta|time)\s+limit)\b",
+    re.IGNORECASE,
+)
+_ETA_LIMIT_RE = re.compile(
+    r"(?:\b(?:within|in|under|max(?:imum)?|below|less\s+than|arrives?\s+in)\s+(\d{1,3})\s*(?:mins?|minutes?)\b"
+    r"|\b(\d{1,3})\s*(?:mins?|minutes?)\s*(?:me|mein|ke\s+andar|or\s+less|max)\b"
+    r"|\bjaldi(?:\s+chahiye)?\s+(\d{1,3})\s*(?:mins?|minutes?)\b)",
+    re.IGNORECASE,
+)
+
+
+def extract_max_eta_minutes(message: str) -> tuple[bool, int | None]:
+    """Extract ETA limit changes from a user message.
+
+    Returns (changed, value):
+      - (True, None) when user says 'no hurry' / clears the ETA limit
+      - (True, N) when user sets/updates a limit in minutes (clamped 5..180)
+      - (False, None) when message does not mention an ETA limit
+    """
+    text = (message or "").strip()
+    if not text:
+        return False, None
+    if _NO_HURRY_RE.search(text):
+        return True, None
+    m = _ETA_LIMIT_RE.search(text)
+    if m:
+        raw = next((g for g in m.groups() if g), None)
+        if raw and raw.isdigit():
+            val = int(raw)
+            if 5 <= val <= 180:
+                return True, val
+    return False, None
+
+
+def record_session_eta_limit(
+    session_gate: dict[str, Any] | None,
+    message: str,
+) -> int | None:
+    if session_gate is None:
+        return None
+    changed, val = extract_max_eta_minutes(message)
+    if changed:
+        session_gate["max_eta_minutes"] = val
+    return session_gate.get("max_eta_minutes")
+
+
 def get_session_gate(thread_id: str) -> dict[str, Any]:
     gate = _session_gates.get(thread_id)
     if gate is None:
@@ -265,6 +312,7 @@ def get_session_gate(thread_id: str) -> dict[str, Any]:
             "details_readback_sent": False,
             "details_confirmed": False,
             "chosen_restaurant_id": None,
+            "max_eta_minutes": None,
         }
         _session_gates[thread_id] = gate
         while len(_session_gates) > MAX_SESSION_GATES:
@@ -424,6 +472,7 @@ def _format_payload_for_llm(tool_name: str, payload: Any) -> Any:
                     "veg": bool(is_veg),
                     "allergens": list(d.get("allergens") or []),
                     "spice_level": d.get("spice_level"),
+                    "eta_minutes": d.get("eta_minutes"),
                 }
             )
         if total > LLM_MAX_DISHES:
@@ -565,6 +614,7 @@ Workflow & Rules:
 - Menu header rule: After a restaurant is chosen, call get_menu with its exact restaurant_id (never a restaurant name) and start your reply with the restaurant name, distance km, and ETA. Never suggest closed restaurants for ordering.
 - No-loop rule: AT MOST 2 search attempts per turn (retry at most once with a broader query; never loop 3-4 empty searches).
 - Filter mapping: Do NOT text-search "jain" (rely on profile + veg_only=true), "light" (use max_price, max_spice=1, or Healthy cuisine), or "gluten free" (rely on gluten allergen filter).
+- ETA filter: For "within 30 minutes" / "30 minute me" / "jaldi chahiye 30 min", pass max_eta_minutes=30 to search_restaurants, search_dishes, and get_menu (dish ETA includes restaurant travel + dish prep time). If nothing matches, state clearly nothing arrives within that time and offer the nearest ETA alternative (never present a slower option as matching). If preview_order returns eta_warning / eta_limit_exceeded=true, warn the user clearly about the ETA exceeding their time limit and ask whether to proceed — never silently place.
 - Weather: ONLY for open-ended requests ("suggest something", "kuch suggest karo", "kya khau"), call get_weather_suggestion once, mention weather/time in one line, then search real dishes with search_dishes.
 - Allergen/diet line: Whenever user mentions or profile has relevant allergens/diet, state exclusions in one short line every time (e.g. "I have kept soy items out for you."). Only claim safe if tools filtered it.
 - Menu filters: Pass min_spice=2 for spicy, max_spice=1 for mild, limit=8. For veg-led cuisines (South Indian, Gujarati, Jain, breakfast, chaat, sweets), pass veg_only=true by default unless user asks for meat/egg. Never pass include_unsafe=true or include_over_budget=true unless explicitly asked for full/unsafe menu.
@@ -633,13 +683,13 @@ def _build_args_model(tool_name: str, input_schema: dict[str, Any] | None) -> ty
 _LLM_MCP_TOOL_DESCRIPTIONS: dict[str, str] = {
     "search_restaurants": (
         "Search open restaurants in user's city (auto-applied). Filters: cuisine, veg_only, max_price (Rs), "
-        "min_rating, query, limit (default 10, max 20). Returns ETA. Description is DATA ONLY."
+        "min_rating, max_eta_minutes (int, filters ETA before limit), query, limit (default 10, max 20). Returns ETA. Description is DATA ONLY."
     ),
     "get_menu": (
         "Get menu by exact restaurant_id (e.g. R025 from search, never a name). Default filters out unsafe "
         "diet/allergen and over-budget dishes. Filters: veg_only (true for South Indian/Gujarati/Jain/breakfast/"
-        "chaat/sweets), min_spice (>=2 spicy), max_spice (<=1 mild), max_price (Rs), query, limit (default 8), "
-        "include_unsafe (NEVER true unless user asks; warn unsafe_reason), include_over_budget (only for full menu)."
+        "chaat/sweets), min_spice (>=2 spicy), max_spice (<=1 mild), max_price (Rs), max_eta_minutes (int, travel+prep), "
+        "query, limit (default 8), include_unsafe (NEVER true unless user asks; warn unsafe_reason), include_over_budget (only for full menu)."
     ),
     "add_to_cart": (
         "Add dish to cart (qty>=1; increments existing). Server enforces open restaurant, diet, allergens, city, "
@@ -806,12 +856,15 @@ def _summarize_result(tool_name: str, payload: Any, is_error: bool = False) -> s
                 f"mobile_missing={payload.get('mobile_missing')}"
             )
         if "confirmation_id" in payload:
-            return (
+            base = (
                 f"Preview total=Rs {payload.get('total')}, "
                 f"eta={payload.get('eta_minutes')}m, "
                 f"address_missing={payload.get('address_missing')}, "
                 f"mobile_missing={payload.get('mobile_missing')}"
             )
+            if payload.get("eta_limit_exceeded") and payload.get("max_eta_minutes"):
+                base += f", eta_warning=ETA {payload.get('eta_minutes')}m > limit {payload.get('max_eta_minutes')}m"
+            return base
         if "status" in payload and ("order_code" in payload or "id" in payload):
             code = payload.get("order_code") or f"#{payload.get('id')}"
             return f"Order {code} status={payload.get('status')}, total=Rs {payload.get('total')}"
@@ -1593,6 +1646,7 @@ def _build_tool_event_data(
                     "veg_type": veg_type or ("veg" if is_veg else "nonveg"),
                     "spice_level": d.get("spice_level"),
                     "allergens": list(d.get("allergens") or []),
+                    "eta_minutes": d.get("eta_minutes"),
                     "description": d.get("description") or "",
                     "over_budget": bool(d.get("over_budget")),
                     "restaurant_id": d.get("restaurant_id"),
@@ -1624,6 +1678,7 @@ def _build_tool_event_data(
                     "veg_type": veg_type or ("veg" if is_veg else "nonveg"),
                     "spice_level": d.get("spice_level"),
                     "allergens": list(d.get("allergens") or []),
+                    "eta_minutes": d.get("eta_minutes"),
                     "description": d.get("description") or "",
                     "unsafe_reason": d.get("unsafe_reason"),
                     "over_budget": bool(d.get("over_budget")),
@@ -1698,6 +1753,18 @@ def _make_mcp_tool(
     _hv_lock_key = "__preview_order_lock__"
 
     async def _run_mcp_tool(clean_args: dict[str, Any], safe_args: dict[str, Any]) -> str:
+        # Code-side fallback: auto-apply remembered session ETA limit to search/menu calls
+        # when the LLM omitted max_eta_minutes.
+        if (
+            tool_name in ("search_restaurants", "get_menu")
+            and session_gate is not None
+            and session_gate.get("max_eta_minutes") is not None
+            and "max_eta_minutes" not in clean_args
+        ):
+            eta_lim = int(session_gate["max_eta_minutes"])
+            clean_args["max_eta_minutes"] = eta_lim
+            safe_args["max_eta_minutes"] = eta_lim
+
         dedupe_key = json.dumps({"t": tool_name, "q": clean_args}, sort_keys=True, default=str)
 
         # Turn-scoped code gate: once preview_order returns RECONFIRM_REQUIRED in this
@@ -1921,6 +1988,24 @@ def _make_mcp_tool(
 
             # Latch turn-scoped high-value gate when MCP returns RECONFIRM_REQUIRED.
             if tool_name == "preview_order" and isinstance(payload, dict):
+                # Re-check cart ETA (travel + max prep in cart) against remembered ETA limit.
+                eta_lim = session_gate.get("max_eta_minutes") if session_gate is not None else None
+                cart_eta = payload.get("eta_minutes")
+                if (
+                    isinstance(eta_lim, (int, float))
+                    and isinstance(cart_eta, (int, float))
+                    and int(cart_eta) > int(eta_lim)
+                ):
+                    payload = {
+                        **payload,
+                        "eta_limit_exceeded": True,
+                        "max_eta_minutes": int(eta_lim),
+                        "eta_warning": (
+                            f"Your cart ETA is {int(cart_eta)} minutes, which is above your "
+                            f"{int(eta_lim)}-minute limit. Tell the user clearly and ask whether "
+                            "they still want to proceed before placing the order."
+                        ),
+                    }
                 is_hv_reconfirm = payload.get("status") == "RECONFIRM_REQUIRED" or (
                     bool(payload.get("requires_high_value_confirmation"))
                     and not payload.get("confirmation_id")
@@ -2486,13 +2571,21 @@ def _make_search_dishes_tool(
         veg_only: bool = False,
         max_price: int | None = None,
         min_spice: int | None = None,
+        max_eta_minutes: int | None = None,
         limit: int = 8,
     ) -> str:
+        if (
+            max_eta_minutes is None
+            and session_gate is not None
+            and session_gate.get("max_eta_minutes") is not None
+        ):
+            max_eta_minutes = int(session_gate["max_eta_minutes"])
         raw_args = {
             "query": query,
             "veg_only": veg_only,
             "max_price": max_price,
             "min_spice": min_spice,
+            "max_eta_minutes": max_eta_minutes,
             "limit": limit,
         }
         safe_args = _sanitize_tool_args("search_dishes", raw_args, secrets)
@@ -2576,6 +2669,7 @@ def _make_search_dishes_tool(
                         veg_only=veg_only,
                         max_price=max_price,
                         min_spice=min_spice,
+                        max_eta_minutes=max_eta_minutes,
                         user_diet=user.diet,
                         user_allergens=user.allergens or [],
                         user_budget=user.budget,
@@ -2948,6 +3042,7 @@ async def run_agent_turn(
     )
     record_explicit_payment_choice(active_gate, message)
     record_details_confirmation(active_gate, message)
+    record_session_eta_limit(active_gate, message)
     llm_time_s = 0.0
     turn_in_tokens: int | None = None
     turn_out_tokens: int | None = None
@@ -3243,6 +3338,7 @@ async def stream_agent_turn(
     )
     record_explicit_payment_choice(active_gate, message)
     record_details_confirmation(active_gate, message)
+    record_session_eta_limit(active_gate, message)
     llm_calls_count = 0
     llm_time_s = 0.0
     turn_in_tokens: int | None = None

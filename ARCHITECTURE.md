@@ -46,6 +46,7 @@ Prompts guide phrasing and UX flow, but an LLM can still forget a rule, hallucin
 - **Explicit payment rule (`PAYMENT_NOT_CHOSEN`):** Payment method is recorded only from the user's own words (`extract_explicit_payment_choice()`); model-supplied defaults like `cod` are stripped and blocked with `PAYMENT_NOT_CHOSEN` before MCP until the user chooses, after which only the chosen method is forwarded.
 - **Detail confirmation gate (`DETAILS_NOT_CONFIRMED`):** In the live Genie flow, `preview_order` and `place_order` are blocked until delivery name, mobile, and address are read back and confirmed with an explicit yes in a later turn (resetting whenever details or city are edited).
 - **Restaurant-first gate (`RESTAURANT_FIRST_REQUIRED`):** Broad mood/cuisine `search_dishes` calls are blocked until a restaurant is chosen (`get_menu` called), unless the user explicitly names a specific dish.
+- **Delivery ETA filter (`max_eta_minutes`):** Shared distance-based ETA filtering applies before `limit` across REST `/api/restaurants`, MCP `search_restaurants`, and Genie agent restaurant/dish searches (dish ETA = restaurant travel + dish prep time).
 
 ## Reliability
 

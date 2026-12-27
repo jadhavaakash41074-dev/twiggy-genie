@@ -68,7 +68,8 @@ async def _authenticate(session: AsyncSession) -> User:
         "The city is applied automatically from the user profile and cannot be overridden. "
         "Optional filters: cuisine (partial match), veg_only (restaurant has at least one veg dish), "
         "max_price (in integer rupees, restaurant has at least one dish <= max_price), "
-        "min_rating (float), query (matches restaurant name or cuisine), limit (default 10, max 20). "
+        "min_rating (float), max_eta_minutes (int, filters ETA <= max_eta_minutes before limit), "
+        "query (matches restaurant name or cuisine), limit (default 10, max 20). "
         "Returns McpRestaurantOut items (no raw description text) with distance_km and distance-based eta_minutes. "
         "Requires Authorization Bearer JWT."
     )
@@ -78,10 +79,13 @@ async def search_restaurants(
     veg_only: bool = False,
     max_price: int | None = None,
     min_rating: float | None = None,
+    max_eta_minutes: int | None = None,
     query: str | None = None,
     limit: int = 10,
     city: str | None = None,
 ) -> list[McpRestaurantOut]:
+    if max_eta_minutes is not None and max_eta_minutes < 1:
+        raise ToolError("max_eta_minutes must be at least 1")
     safe_limit = min(max(limit, 1), MCP_MAX_SEARCH_LIMIT)
     async with AsyncSessionLocal() as session:
         user = await _authenticate(session)
@@ -104,6 +108,7 @@ async def search_restaurants(
                 veg_only=veg_only,
                 max_price=max_price,
                 min_rating=min_rating,
+                max_eta_minutes=max_eta_minutes,
                 open_only=True,
                 q=query,
                 limit=safe_limit,
@@ -163,11 +168,12 @@ async def search_restaurants(
         "deduplicated by name+variant and sorted by rating descending. "
         "Optional filters: veg_only (set true by default for veg-led cuisines like South Indian, Gujarati, Jain, breakfast, chaat, sweets), "
         "min_spice (0-5; use >=2 for spicy), max_spice (0-5; use <=1 for mild), "
-        "max_price (in integer rupees), query (partial match on dish name), limit (default 8, max 100), "
+        "max_price (in integer rupees), max_eta_minutes (int, excludes dishes where travel + prep > limit), "
+        "query (partial match on dish name), limit (default 8, max 100), "
         "include_unsafe (default false), include_over_budget (default false; true only when user asks for full menu). "
         "IMPORTANT: NEVER pass include_unsafe=true unless the user explicitly asks to see unsafe/all dishes, "
         "and if you do, clearly warn the user about each dish's unsafe_reason. "
-        "Prices are in integer rupees and prep_minutes are in minutes. "
+        "Prices are in integer rupees, prep_minutes and eta_minutes (travel + prep) are in minutes. "
         "Fails with an error if the restaurant does not exist. Requires Authorization Bearer JWT."
     )
 )
@@ -177,11 +183,14 @@ async def get_menu(
     min_spice: int | None = None,
     max_spice: int | None = None,
     max_price: int | None = None,
+    max_eta_minutes: int | None = None,
     query: str | None = None,
     limit: int = 8,
     include_unsafe: bool = False,
     include_over_budget: bool = False,
 ) -> list[DishOut]:
+    if max_eta_minutes is not None and max_eta_minutes < 1:
+        raise ToolError("max_eta_minutes must be at least 1")
     safe_limit = min(max(limit, 1), MCP_MAX_MENU_LIMIT)
     async with AsyncSessionLocal() as session:
         user = await _authenticate(session)
@@ -201,6 +210,16 @@ async def get_menu(
             )
         except HTTPException as exc:
             raise ToolError(str(exc.detail)) from None
+
+        eta_city = user.city if (user.city and user.city.strip()) else restaurant.city
+        eta_by_dish_id = {
+            d.id: restaurant_service.compute_eta(restaurant, eta_city, [d])
+            for d in dishes
+        }
+        if max_eta_minutes is not None:
+            dishes = [
+                d for d in dishes if eta_by_dish_id[d.id] <= int(max_eta_minutes)
+            ]
 
         triples = restaurant_service.prepare_menu_for_user(
             dishes,
@@ -224,6 +243,7 @@ async def get_menu(
                 price=int(round(d.price)),
                 prep_minutes=d.prep_minutes,
                 rating=d.rating,
+                eta_minutes=eta_by_dish_id.get(d.id),
                 unsafe_reason=unsafe_reason,
                 over_budget=over_budget,
             )

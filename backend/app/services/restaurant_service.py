@@ -59,6 +59,7 @@ async def search_restaurants(
     veg_only: bool = False,
     max_price: int | None = None,
     min_rating: float | None = None,
+    max_eta_minutes: int | None = None,
     open_only: bool = True,
     q: str | None = None,
     limit: int = 20,
@@ -105,17 +106,50 @@ async def search_restaurants(
         )
 
     stmt = stmt.order_by(Restaurant.rating.desc(), Restaurant.id.asc())
-    # When user city is known, sort matching rows by distance ascending before slicing.
+    # When user city is known or max_eta_minutes is set, filter/sort BEFORE slicing limit.
     has_city_center = bool(
         city and city.strip() and CITY_CENTERS.get(city.strip().lower()) is not None
     )
-    if not has_city_center:
+    if not has_city_center and max_eta_minutes is None:
         stmt = stmt.offset(safe_offset).limit(safe_limit)
         result = await session.execute(stmt)
         return list(result.scalars().all())
 
     result = await session.execute(stmt)
-    ordered = sort_restaurants_by_distance(list(result.scalars().all()), city)
+    candidates = list(result.scalars().all())
+    if not candidates:
+        return []
+
+    if max_eta_minutes is not None:
+        cand_ids = [r.id for r in candidates]
+        prep_stmt = (
+            select(Dish.restaurant_id, func.min(Dish.prep_minutes))
+            .where(Dish.restaurant_id.in_(cand_ids))
+            .group_by(Dish.restaurant_id)
+        )
+        prep_rows = (await session.execute(prep_stmt)).all()
+        min_prep_by_rest = {
+            rid: int(mp) for rid, mp in prep_rows if mp is not None
+        }
+        candidates = [
+            r
+            for r in candidates
+            if compute_eta(
+                r,
+                city,
+                [],
+                min_prep_minutes=min_prep_by_rest.get(r.id),
+            )
+            <= int(max_eta_minutes)
+        ]
+        if not candidates:
+            return []
+
+    ordered = (
+        sort_restaurants_by_distance(candidates, city)
+        if has_city_center
+        else candidates
+    )
     return ordered[safe_offset : safe_offset + safe_limit]
 
 
@@ -308,6 +342,7 @@ async def search_dishes(
     max_price: int | None = None,
     min_spice: int | None = None,
     max_spice: int | None = None,
+    max_eta_minutes: int | None = None,
     user_diet: str | None = None,
     user_allergens: Sequence[str] | None = None,
     user_budget: int | None = None,
@@ -373,6 +408,10 @@ async def search_dishes(
         over_budget = user_budget is not None and unit_price > user_budget
         if over_budget and not include_over_budget:
             continue
+        if max_eta_minutes is not None:
+            dish_eta = compute_eta(rest, city, [dish])
+            if dish_eta > int(max_eta_minutes):
+                continue
         key = (rest.id, _dish_dedupe_key(dish.name))
         existing = best_by_key.get(key)
         if existing is None or (dish.rating, -unit_price) > (

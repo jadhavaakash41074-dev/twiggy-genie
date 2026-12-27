@@ -27,7 +27,7 @@ Built with **FastAPI**, **PostgreSQL (Supabase)**, **FastMCP** (remote Streamabl
 
 | Tool | Purpose |
 |---|---|
-| `search_restaurants` | Search open restaurants in the user's city (sorted nearest first, no raw description text) with distance-based ETA and rating. |
+| `search_restaurants` | Search open restaurants in the user's city (sorted nearest first, optional `max_eta_minutes` filter applied before limit, no raw description text) with distance-based ETA and rating. |
 | `get_menu` | Fetch a restaurant's menu filtered by the user's diet, allergens (with synonyms), and optional spice/veg/budget/query filters. |
 | `add_to_cart` | Add/increment (`quantity >= 1`), remove (`quantity=0`), or switch restaurants (`replace_cart=true`) with full guardrail checks. |
 | `view_cart` | Return the current cart items, restaurant info, and server-computed integer rupee total. |
@@ -164,7 +164,7 @@ cd backend
 
 ## Evals and Tests
 
-- **Backend unit tests:** **100 passed** (in `backend/tests/`, covering auth, MCP 8-tool contract & unauth rejection, guardrails, orders/confirmation/cancel/payment/address-update flows, usual-order memory, session gates, high-value same-turn code gate + parallel lock, explicit-only payment enforcement, delivery details read-back gate, restaurant-first gate, mobile digitwise normalization, Groq Whisper voice transcription, spoken English number/digit conversion, Gemini fallback/timeout/500 handling, rate limits, caching, and group orders).
+- **Backend unit tests:** **102 passed** (in `backend/tests/`, covering auth, MCP 8-tool contract & unauth rejection, guardrails, ETA filtering, orders/confirmation/cancel/payment/address-update flows, usual-order memory, session gates, high-value same-turn code gate + parallel lock, explicit-only payment enforcement, delivery details read-back gate, restaurant-first gate, mobile digitwise normalization, Groq Whisper voice transcription, spoken English number/digit conversion, Gemini fallback/timeout/500 handling, rate limits, caching, and group orders).
 - **Eval dataset:** **40** intents in `intents.json`.
 - **Fresh 43-intent end-to-end baseline run (`evals/results.json`, 26 Dec 2026; Phase-46 server, *before* Phase 48–54 agent changes; `gemini-3.5-flash-lite` with fallback `gemini-3.1-flash-lite`, `delay=8.0s`):**
   - **39 passed**, **4 failed**, **0 errored** (**90.7%** pass rate; `40` dataset intents + `#101`/`#102` targeted injection + `#103` targeted high-value)

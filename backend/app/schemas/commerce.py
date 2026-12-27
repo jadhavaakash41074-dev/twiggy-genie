@@ -32,6 +32,7 @@ class DishOut(BaseModel):
     price: int
     prep_minutes: int
     rating: float
+    eta_minutes: int | None = None
     unsafe_reason: str | None = None
     over_budget: bool = False
 

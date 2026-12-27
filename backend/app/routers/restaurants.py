@@ -45,6 +45,7 @@ async def list_restaurants(
     veg_only: bool = False,
     max_price: int | None = None,
     min_rating: float | None = None,
+    max_eta_minutes: int | None = Query(default=None, ge=1, le=300),
     open_only: bool = True,
     q: str | None = None,
     limit: int = Query(default=20, ge=1, le=100),
@@ -60,6 +61,7 @@ async def list_restaurants(
         veg_only=veg_only,
         max_price=max_price,
         min_rating=min_rating,
+        max_eta_minutes=max_eta_minutes,
         open_only=open_only,
         q=q,
         limit=limit,
@@ -83,7 +85,7 @@ async def list_restaurants(
     for restaurant in restaurants:
         eta = compute_eta(
             restaurant,
-            user_city,
+            effective_city,
             [],
             min_prep_minutes=min_prep_by_rest.get(restaurant.id),
         )
@@ -100,7 +102,7 @@ async def list_restaurants(
                 price_band=restaurant.price_band,
                 lat=restaurant.lat,
                 lng=restaurant.lng,
-                distance_km=compute_distance_km(restaurant, user_city),
+                distance_km=compute_distance_km(restaurant, effective_city),
                 eta_minutes=eta,
             )
         )

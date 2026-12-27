@@ -2866,7 +2866,7 @@ def test_format_payload_for_llm_trims_restaurants_menu_and_dishes():
     assert len(trimmed_m["dishes"]) == 15
     assert trimmed_m["note"] == "showing 15 of 20, ask for more"
     assert set(trimmed_m["dishes"][0].keys()) == {
-        "id", "name", "price", "veg", "allergens", "spice_level"
+        "id", "name", "price", "veg", "allergens", "spice_level", "eta_minutes"
     }
 
     trimmed_sd = _format_payload_for_llm("search_dishes", dishes)
@@ -3361,8 +3361,9 @@ async def test_restaurants_endpoint_uses_group_by_min_prep_minutes():
             assert len(data) == 1
             assert data[0]["id"] == "R010"
             assert data[0]["name"] == "Fast Kitchen"
-            # prep=12 + default travel=15 (no auth user_city) -> 27
-            assert data[0]["eta_minutes"] == 27
+            # prep=12 + distance-based travel from Bengaluru center (~0.5 km -> 7m) -> 19
+            # Matches the exact effective_city ETA used by max_eta_minutes filtering.
+            assert data[0]["eta_minutes"] == 19
             assert any("min(" in s.lower() and "group by" in s.lower() for s in executed_sqls)
     finally:
         app.dependency_overrides.clear()
@@ -6507,6 +6508,233 @@ async def test_phase53_mobile_digits_details_gate_restaurant_first_and_budget_sp
     budget_other = ag._clean_for_speech("Your bill exceeds your budget of ₹500.")
     assert "kharcha" not in budget_other.lower()
     assert "budget" in budget_other.lower()
+
+
+@pytest.mark.asyncio
+async def test_phase58_max_eta_filter_restaurants_dishes_and_mcp():
+    import inspect
+
+    from app.mcp_server import server as mcp_srv
+    from app.models.restaurant import Dish, Restaurant
+    from app.services import agent_service as ag
+    from app.services import restaurant_service
+
+    # City center: Mumbai (19.0760, 72.8777)
+    r_slow_high_rating = Restaurant(
+        id="R_SLOW",
+        name="Far Palace",
+        city="Mumbai",
+        cuisine="North Indian",
+        description="Far.",
+        lat=19.2000,  # ~13.8 km -> travel ~47m
+        lng=72.8777,
+        rating=4.9,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+    r_fast_lower_rating = Restaurant(
+        id="R_FAST",
+        name="Near Bistro",
+        city="Mumbai",
+        cuisine="North Indian",
+        description="Near.",
+        lat=19.0800,  # ~0.4 km -> travel ~7m
+        lng=72.8777,
+        rating=4.1,
+        open_hours="10:00-23:00",
+        is_open=True,
+        price_band=2,
+    )
+
+    # Mock DB returning restaurants on call 1 and MIN(prep_minutes) GROUP BY on call 2
+    class _RestEtaDB:
+        def __init__(self, rests, prep_map):
+            self.rests = rests
+            self.prep_map = prep_map
+            self.calls = 0
+
+        async def execute(self, stmt):
+            self.calls += 1
+            if self.calls == 1:
+                return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: list(self.rests)))
+            return SimpleNamespace(all=lambda: list(self.prep_map.items()))
+
+    # 1. max_eta_minutes=30 excludes slow restaurant (even though higher rating and ordered first)
+    db1 = _RestEtaDB([r_slow_high_rating, r_fast_lower_rating], {"R_SLOW": 10, "R_FAST": 12})
+    res_fast = await restaurant_service.search_restaurants(
+        db1, city="Mumbai", max_eta_minutes=30, limit=1
+    )
+    assert [r.id for r in res_fast] == ["R_FAST"]
+
+    # 2. Filter BEFORE limit: without city center (rating order puts R_SLOW first!), limit=1 still finds R_FAST
+    r_no_center_slow = Restaurant(
+        id="R_NC_SLOW", name="Slow Top", city="Jaipur", cuisine="Indian",
+        description="Slow.", lat=26.9, lng=75.8, rating=5.0, open_hours="10:00-23:00",
+        is_open=True, price_band=2,
+    )
+    r_no_center_fast = Restaurant(
+        id="R_NC_FAST", name="Fast Second", city="Jaipur", cuisine="Indian",
+        description="Fast.", lat=26.9, lng=75.8, rating=4.0, open_hours="10:00-23:00",
+        is_open=True, price_band=2,
+    )
+    # Default travel = 15m -> slow total 15+25=40m (>30), fast total 15+10=25m (<=30)
+    db2 = _RestEtaDB([r_no_center_slow, r_no_center_fast], {"R_NC_SLOW": 25, "R_NC_FAST": 10})
+    res_before_limit = await restaurant_service.search_restaurants(
+        db2, city="Jaipur", max_eta_minutes=30, limit=1
+    )
+    assert [r.id for r in res_before_limit] == ["R_NC_FAST"]
+
+    # 3. No match returns empty list (never slow restaurants)
+    db3 = _RestEtaDB([r_slow_high_rating], {"R_SLOW": 10})
+    res_empty = await restaurant_service.search_restaurants(
+        db3, city="Mumbai", max_eta_minutes=20, limit=5
+    )
+    assert res_empty == []
+
+    # 4. Dish prep time pushing total ETA over limit is excluded while fast dish stays
+    d_fast = Dish(
+        id="D_FAST", restaurant_id="R_FAST", name="Quick Dosa", veg_type="veg",
+        jain_friendly=False, spice_level=1, allergens=[], price=150, prep_minutes=10, rating=4.5,
+    )  # travel ~7m + 10m = 17m <= 25m
+    d_slow_prep = Dish(
+        id="D_SLOW_PREP", restaurant_id="R_FAST", name="Slow Dum Biryani", veg_type="veg",
+        jain_friendly=False, spice_level=2, allergens=[], price=220, prep_minutes=25, rating=4.9,
+    )  # travel ~7m + 25m = 32m > 25m
+
+    class _DishEtaDB:
+        async def execute(self, stmt):
+            return SimpleNamespace(all=lambda: [(d_slow_prep, r_fast_lower_rating), (d_fast, r_fast_lower_rating)])
+
+    dish_res = await restaurant_service.search_dishes(
+        _DishEtaDB(), city="Mumbai", max_eta_minutes=25, limit=5
+    )
+    assert [d["id"] for d in dish_res] == ["D_FAST"]
+    assert dish_res[0]["eta_minutes"] <= 25
+
+    # Dish no-match returns empty, not slow dish
+    dish_empty = await restaurant_service.search_dishes(
+        _DishEtaDB(), city="Mumbai", max_eta_minutes=10, limit=5
+    )
+    assert dish_empty == []
+
+    # 5. MCP search_restaurants accepts max_eta_minutes & keeps strictly 8 tools
+    sig = inspect.signature(mcp_srv.search_restaurants)
+    assert "max_eta_minutes" in sig.parameters
+    assert "max_eta_minutes" in ag.GENIE_SYSTEM_PROMPT
+    assert len(await mcp_srv.mcp.list_tools()) == 8
+
+
+@pytest.mark.asyncio
+async def test_phase59_get_menu_eta_filter_session_memory_and_preview_warning():
+    import json
+    from unittest.mock import AsyncMock, patch
+
+    from app.mcp_server import server as mcp_srv
+    from app.models.restaurant import Dish, Restaurant
+    from app.services import agent_service as ag
+
+    # 1. MCP get_menu filters out slow dish (45m total) when max_eta_minutes=30,
+    # keeps it without limit, and preserves strictly 8 MCP tools.
+    rest = Restaurant(
+        id="R_ETA", name="Quick & Slow", city="Mumbai", cuisine="North Indian",
+        description="Mixed prep times.", lat=19.0760, lng=72.8777,  # ~0km -> travel=5m
+        rating=4.5, open_hours="10:00-23:00", is_open=True, price_band=2,
+    )
+    fast_dish = Dish(
+        id="D_QUICK", restaurant_id="R_ETA", name="Quick Paneer", veg_type="veg",
+        jain_friendly=False, spice_level=2, allergens=[], price=220, prep_minutes=15, rating=4.4,
+    )  # 5 + 15 = 20m <= 30m
+    slow_dish = Dish(
+        id="D_SLOW", restaurant_id="R_ETA", name="Slow Handi", veg_type="veg",
+        jain_friendly=False, spice_level=2, allergens=[], price=240, prep_minutes=40, rating=4.8,
+    )  # 5 + 40 = 45m > 30m
+    user = SimpleNamespace(
+        id=959, name="Aarav Sharma", email="p59@test.local",
+        city="Mumbai", diet="veg", allergens=["peanut"], budget=500,
+        address="12 Marine Drive, Mumbai", mobile="9876543210",
+    )
+
+    class _FakeMenuSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def get(self, model, pk):
+            return rest if pk == "R_ETA" else None
+
+    with (
+        patch.object(mcp_srv, "AsyncSessionLocal", return_value=_FakeMenuSession()),
+        patch.object(mcp_srv, "_authenticate", new=AsyncMock(return_value=user)),
+        patch.object(mcp_srv.restaurant_service, "get_menu", new=AsyncMock(return_value=[fast_dish, slow_dish])),
+    ):
+        limited = await mcp_srv.get_menu(restaurant_id="R_ETA", max_eta_minutes=30, limit=10)
+        assert [d.id for d in limited] == ["D_QUICK"]
+        assert limited[0].eta_minutes == 20
+
+        unlimited = await mcp_srv.get_menu(restaurant_id="R_ETA", limit=10)
+        assert {d.id for d in unlimited} == {"D_QUICK", "D_SLOW"}
+        assert len(await mcp_srv.mcp.list_tools()) == 8
+
+    # 2. Session memory: set -> persist across turns -> update -> clear on "no hurry"
+    ag.clear_session_gates()
+    gate = ag.get_session_gate("sess-eta-59")
+    gate["city_confirmed"] = True
+    gate["budget_decided"] = True
+    gate["payment_method"] = "cod"
+    gate["details_readback_sent"] = True
+    gate["details_confirmed"] = True
+
+    assert ag.record_session_eta_limit(gate, "Something spicy under 300 in 30 minutes") == 30
+    assert ag.record_session_eta_limit(gate, "Choose the first restaurant") == 30
+    assert ag.record_session_eta_limit(gate, "actually within 45 minutes is fine") == 45
+    assert ag.record_session_eta_limit(gate, "no hurry, any time works") is None
+
+    # 3. Auto-injection into search_restaurants / get_menu + preview ETA warning
+    assert ag.record_session_eta_limit(gate, "jaldi chahiye 30 min") == 30
+    captured = []
+
+    class _FakeEtaMCP:
+        async def call_tool(self, name, args):
+            captured.append((name, dict(args)))
+            if name == "get_menu":
+                return _FakeCallResult([{"id": "D_QUICK", "name": "Quick Paneer", "price": 220, "eta_minutes": 20}])
+            if name == "preview_order":
+                return _FakeCallResult(
+                    {
+                        "status": "READY",
+                        "confirmation_id": "conf-eta-59",
+                        "total": 240,
+                        "eta_minutes": 45,  # exceeds remembered 30m limit!
+                        "address_missing": False,
+                        "mobile_missing": False,
+                        "requires_high_value_confirmation": False,
+                    }
+                )
+            raise AssertionError(name)
+
+    recorded = []
+    menu_tool = ag._make_mcp_tool(
+        _FakeEtaMCP(), "get_menu", "Menu.",
+        {"type": "object", "properties": {"restaurant_id": {"type": "string"}, "max_eta_minutes": {"type": "integer"}}},
+        recorded, [], user=user, turn_cache={}, session_gate=gate,
+    )
+    await menu_tool.ainvoke({"restaurant_id": "R_ETA"})
+    assert captured[-1] == ("get_menu", {"restaurant_id": "R_ETA", "max_eta_minutes": 30})
+    assert recorded[-1].args["max_eta_minutes"] == 30
+
+    preview_tool = ag._make_mcp_tool(
+        _FakeEtaMCP(), "preview_order", "Preview.",
+        {"type": "object", "properties": {"payment_method": {"type": "string"}}},
+        recorded, [], user=user, turn_cache={}, session_gate=gate,
+    )
+    prev_out = json.loads(await preview_tool.ainvoke({}))
+    assert prev_out["eta_limit_exceeded"] is True
+    assert prev_out["max_eta_minutes"] == 30
+    assert "45 minutes" in prev_out["eta_warning"]
+    assert "eta_warning=ETA 45m > limit 30m" in recorded[-1].result_summary
 
 
 
