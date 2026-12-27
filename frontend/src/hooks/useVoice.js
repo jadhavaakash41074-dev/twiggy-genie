@@ -1,31 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { transcribeVoiceApi } from "../api/client.js";
 import { transliterateToRoman } from "../utils/transliterate.js";
+import {
+  DEFAULT_RECOGNITION_LANG,
+  DEFAULT_UTTERANCE_LANG,
+  isAllowedVoiceLang,
+  resolveRecognitionLang,
+  resolveSpeechTarget,
+  selectBestFemaleVoice,
+} from "../utils/voiceSelect.js";
 
 const MAX_RECORD_MS = 15000;
 const SILENCE_THRESHOLD = 0.02;
 const SILENCE_STOP_MS = 1600;
 
 const VOICE_PREF_KEY = "twiggy_voice_enabled";
-
-const FEMALE_VOICE_PRIORITY = [
-  "google uk english female",
-  "google हिन्दी",
-  "veena",
-  "heera",
-  "kalpana",
-  "swara",
-  "lekha",
-  "aria",
-  "jenny",
-  "samantha",
-  "google us english",
-  "zira", // last resort only when nothing else is available
-];
-
-const MALE_BLACKLIST = ["ravi", "hemant", "david", "mark", "george", "male"];
-const FEMALE_NAME_RE =
-  /female|woman|veena|heera|kalpana|swara|aria|jenny|samantha|lekha|neerja|aditi|priya|karen|moira|tessa|victoria|susan|hazel|libby/i;
 
 // Session-scoped voice lock — NEVER changes once locked.
 let _lockedVoice = null;
@@ -213,42 +202,8 @@ export function cleanTextForSpeech(raw) {
   return text;
 }
 
-function isBlacklistedMale(voice) {
-  const name = String(voice?.name || "").toLowerCase();
-  return MALE_BLACKLIST.some((m) => name.includes(m));
-}
-
-function selectBestFemaleVoice(voices) {
-  if (!voices || voices.length === 0) return null;
-  const nonMale = voices.filter((v) => !isBlacklistedMale(v));
-
-  for (const target of FEMALE_VOICE_PRIORITY) {
-    const match = nonMale.find((v) =>
-      String(v.name || "").toLowerCase().includes(target)
-    );
-    if (match) return match;
-  }
-
-  const inFemale = nonMale.find((v) => {
-    const lang = String(v.lang || "").toLowerCase();
-    return (lang === "en-in" || lang === "hi-in") && FEMALE_NAME_RE.test(v.name || "");
-  });
-  if (inFemale) return inFemale;
-
-  const anyFemale = nonMale.find((v) => FEMALE_NAME_RE.test(v.name || ""));
-  if (anyFemale) return anyFemale;
-
-  const enInOrUs = nonMale.find((v) => {
-    const lang = String(v.lang || "").toLowerCase();
-    return lang === "en-in" || lang === "en-us" || lang.startsWith("en-");
-  });
-  if (enInOrUs) return enInOrUs;
-
-  return nonMale[0] || voices[0] || null;
-}
-
 function formatVoiceLabel(voice) {
-  if (!voice) return "Voice: Loading...";
+  if (!voice) return `Voice: Default (${DEFAULT_UTTERANCE_LANG})`;
   const shortName = String(voice.name || "")
     .replace(/^Microsoft\s+/i, "")
     .replace(/\s*Online\s*\(Natural\)\s*/i, " ")
@@ -265,8 +220,10 @@ function ensureLockedVoice(voices) {
       console.info(`  ${v.name} (${v.lang})`);
     });
   }
-  // Only lock ONCE; never overwrite once set.
-  if (_lockedVoice !== null) return _lockedVoice;
+  // Only lock ONCE; never overwrite once set. Never lock a non-allowed language.
+  if (_lockedVoice !== null && isAllowedVoiceLang(_lockedVoice.lang)) {
+    return _lockedVoice;
+  }
   const chosen = selectBestFemaleVoice(voices);
   if (chosen) {
     _lockedVoice = chosen;
@@ -274,6 +231,11 @@ function ensureLockedVoice(voices) {
       _loggedLockedVoice = true;
       console.info(`Locked voice: ${chosen.name} (${chosen.lang})`);
     }
+  } else if (voices && voices.length > 0 && !_loggedLockedVoice) {
+    _loggedLockedVoice = true;
+    console.info(
+      `Locked voice: none in allowed languages (en-IN/hi-IN/en-GB/en-US); using default (${DEFAULT_UTTERANCE_LANG})`
+    );
   }
   return _lockedVoice;
 }
@@ -371,9 +333,7 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
       const list = synth.getVoices?.() || [];
       if (list.length > 0) {
         const locked = ensureLockedVoice(list);
-        if (locked) {
-          setActiveVoiceLabel(formatVoiceLabel(locked));
-        }
+        setActiveVoiceLabel(formatVoiceLabel(locked));
       }
     };
 
@@ -500,10 +460,10 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
         done = true;
         const list = synth.getVoices?.() || [];
         const locked = ensureLockedVoice(list);
-        if (locked) setActiveVoiceLabel(formatVoiceLabel(locked));
+        setActiveVoiceLabel(formatVoiceLabel(locked));
         resolve(locked);
       };
-      const timer = setTimeout(finish, 1000);
+      const timer = setTimeout(finish, 1500);
       if (typeof synth.addEventListener === "function") {
         const handler = () => {
           clearTimeout(timer);
@@ -511,6 +471,14 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
           finish();
         };
         synth.addEventListener("voiceschanged", handler);
+      } else {
+        const prev = synth.onvoiceschanged;
+        synth.onvoiceschanged = (ev) => {
+          clearTimeout(timer);
+          synth.onvoiceschanged = prev;
+          if (typeof prev === "function") prev(ev);
+          finish();
+        };
       }
     });
   }, [synthesisSupported]);
@@ -535,10 +503,10 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
       stopSpeaking();
 
       const lockedVoice = await waitForLockedVoice();
-      if (!lockedVoice) {
-        console.warn("[Twiggy Voice] Skipping speech — locked voice not ready yet.");
-        return;
-      }
+      const { voice: targetVoice, lang: targetLang } = resolveSpeechTarget(
+        lockedVoice,
+        synth.getVoices?.() || []
+      );
 
       const runUtterance = () => {
         pendingSpeakTimerRef.current = null;
@@ -551,11 +519,15 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
         }
 
         console.info(
-          `[Twiggy Voice] Speaking (len=${cleaned.length}) with: ${lockedVoice.name} (${lockedVoice.lang})`
+          `[Twiggy Voice] Speaking (len=${cleaned.length}) with: ${
+            targetVoice ? `${targetVoice.name} (${targetVoice.lang})` : "default voice"
+          } | utterance.lang=${targetLang}`
         );
         const utterance = new SpeechSynthesisUtterance(cleaned);
-        utterance.voice = lockedVoice;
-        utterance.lang = lockedVoice.lang || "en-IN";
+        if (targetVoice) {
+          utterance.voice = targetVoice;
+        }
+        utterance.lang = targetLang;
         utterance.pitch = 1.0;
         utterance.rate = 1.05;
 
@@ -603,7 +575,8 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
       if (!Ctor) return;
 
       const recognition = new Ctor();
-      recognition.lang = langCode;
+      const effectiveLang = resolveRecognitionLang(langCode);
+      recognition.lang = effectiveLang;
       recognition.interimResults = true;
       recognition.continuous = false;
       recognition.maxAlternatives = 3;
@@ -817,7 +790,7 @@ export function useVoice({ token, onFinalTranscript, onInterimTranscript }) {
         return;
       }
       if (webSpeechSupported) {
-        startRecognitionWithLang("hi-IN");
+        startRecognitionWithLang(DEFAULT_RECOGNITION_LANG);
       } else {
         setVoiceError("Could not start the microphone. Please try again.");
       }
