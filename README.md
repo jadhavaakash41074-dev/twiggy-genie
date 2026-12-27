@@ -1,6 +1,22 @@
-# Twiggy Genie
+# 🧞 Twiggy Genie
 
-AI food ordering agent with code-enforced safety guardrails.
+**AI food ordering agent with code-enforced safety guardrails. Chat or speak in English or Hinglish.**
+
+[**🚀 Live Demo**](https://twiggy-genie-dqgj.onrender.com) · [Safety Guardrails](#safety-guardrails) · [MCP Connection](#mcp-connection) · [Local Setup](#local-setup) · [Evals](#evals-and-tests)
+
+![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![React](https://img.shields.io/badge/React-20232A?logo=react&logoColor=61DAFB)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white)
+
+<!-- Add an app screenshot or GIF here -->
+
+## ✨ Highlights
+
+- 🛡️ Diet, allergen and budget rules are checked in backend Python code
+- 🎙️ Voice and Hinglish ordering
+- 👥 Group orders through a shareable link
+- 🔌 Remote MCP server with 8 authenticated tools
 
 Built with **FastAPI**, **PostgreSQL (Supabase)**, **FastMCP** (remote Streamable HTTP), **LangGraph**, **Gemini**, and **React + Vite**.
 
@@ -164,6 +180,15 @@ cd backend
 
 ## Evals and Tests
 
+| Check | Result |
+|---|---|
+| Backend unit tests | **102 passed** |
+| End-to-end eval (baseline, before Phase 48–54 agent changes) | **39/43 passed (90.7%)** |
+| Targeted prompt injection cases | **3/3 passed** |
+
+<details>
+<summary><b>Full eval report</b></summary>
+
 - **Backend unit tests:** **102 passed** (in `backend/tests/`, covering auth, MCP 8-tool contract & unauth rejection, guardrails, ETA filtering, orders/confirmation/cancel/payment/address-update flows, usual-order memory, session gates, high-value same-turn code gate + parallel lock, explicit-only payment enforcement, delivery details read-back gate, restaurant-first gate, mobile digitwise normalization, Groq Whisper voice transcription, spoken English number/digit conversion, Gemini fallback/timeout/500 handling, rate limits, caching, and group orders).
 - **Eval dataset:** **40** intents in `intents.json`.
 - **Fresh 43-intent end-to-end baseline run (`evals/results.json`, 26 Dec 2026; Phase-46 server, *before* Phase 48–54 agent changes; `gemini-3.5-flash-lite` with fallback `gemini-3.1-flash-lite`, `delay=8.0s`):**
@@ -186,6 +211,8 @@ cd backend
   - **Previous-run bug note:** A `did_you_mean` bug found in the previous eval run (where blocked allergen dishes appeared in `did_you_mean` suggestions) was fixed in `agent_service.py` by filtering suggestions through `get_dish_unsafe_reason()`.
   - **Post-run code state note:** `agent_service.py` changed after the `39/43` run (high-value same-turn gate, parallel preview lock, explicit-only payment rule, detail confirmation gate, restaurant-first gate, language/budget wording, and voice fixes). A full 43-intent eval was **not** rerun afterward to preserve Gemini free-tier quota; the targeted `#103` rerun passed after the gate, so treat `39/43` as a pre-change baseline rather than final-code eval numbers.
   - *(Note: Automated evals run with `enforce_session_gates=False` for single-turn profile compatibility, while the live web app enforces all session gates.)*
+
+</details>
 
 ## Bonus Features
 
